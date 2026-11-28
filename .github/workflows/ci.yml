@@ -3,6 +3,7 @@ name: CI
 on:
   push:
     branches: ["**"]
+    tags: ["v*"]
   pull_request:
   workflow_dispatch:
 
@@ -44,10 +45,15 @@ jobs:
           python -m ruff check .
           python -m ruff format --check .
 
-      # Rust is on every runner; a Mac build is for both kinds of Mac.
+      # Rust is on every runner. A Mac build is for both kinds of Mac; a Linux
+      # build is against musl, linked statically, to run on any Linux.
       - name: Add the Mac targets
         if: runner.os == 'macOS'
         run: rustup target add aarch64-apple-darwin x86_64-apple-darwin
+
+      - name: Add the musl target
+        if: runner.os == 'Linux'
+        run: rustup target add x86_64-unknown-linux-musl
 
       - name: Build a2ltool into the plugin
         run: python build/build.py
@@ -66,3 +72,49 @@ jobs:
         env:
           QT_QPA_PLATFORM: offscreen
         run: python -m pytest -q -n auto
+
+      # On a tag, the a2ltool this job built and tested goes into the release:
+      # one from each system.
+      - name: Keep a2ltool for the release
+        if: startsWith(github.ref, 'refs/tags/v') && matrix.python == '3.14'
+        uses: actions/upload-artifact@v7
+        with:
+          name: a2ltool-${{ runner.os }}
+          path: a2lgen/bin/
+          if-no-files-found: error
+
+  # A tag v<VERSION> makes a GitHub release with the zip pycangui installs,
+  # a2ltool for each system in it. plugins.json is then written from that zip
+  # (build/pack.py --list) and committed.
+  release:
+    needs: test
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.14"
+
+      - uses: actions/download-artifact@v7
+        with:
+          pattern: a2ltool-*
+          path: a2lgen/bin
+          merge-multiple: true
+
+      - name: Pack
+        run: python build/pack.py "${{ github.ref_name }}"
+
+      - uses: actions/attest-build-provenance@v4
+        with:
+          subject-path: dist/*.zip
+
+      - uses: softprops/action-gh-release@v3
+        with:
+          files: dist/*.zip
+          generate_release_notes: true

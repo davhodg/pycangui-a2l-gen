@@ -20,19 +20,16 @@ from pathlib import Path
 
 from PySide6.QtCore import QObject, QProcess, Signal
 
-#: The program, relative to the plugin's folder (".exe" on Windows).
-PROGRAM = Path("bin") / "a2ltool"
+#: The program for each system, in the plugin's bin folder. One plugin carries
+#: all three, so each has its own name.
+PROGRAMS = {"win32": "a2ltool.exe", "linux": "a2ltool", "darwin": "a2ltool-macos"}
 #: What --update takes: everything about each item, or only its address.
 UPDATE_TYPES = ("FULL", "ADDRESSES")
 
 
-def program(folder: Path) -> Path:
-    """The a2ltool the plugin carries. The .exe on Windows, which also has the
-    Linux one beside it in a plugin made for both."""
-    path = folder / PROGRAM
-    if sys.platform == "win32":
-        path = path.with_suffix(".exe")
-    return path
+def program(folder: Path, system: str = sys.platform) -> Path:
+    """The a2ltool the plugin carries for this system."""
+    return folder / "bin" / PROGRAMS.get(system, "a2ltool")
 
 
 def quote(arg: str) -> str:

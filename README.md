@@ -14,8 +14,12 @@ conversion, unit and limits for each, comes next.
 
 ## Installing
 
+In pycangui, *Manage plugins*, *Check for plugins*, or install the zip from the
+[releases](https://github.com/davhodg/pycangui-a2l-gen/releases). One zip serves Windows, Linux
+and macOS: it carries a2ltool for each.
+
 It needs pycangui with plugin API 3, which is in the release after 0.6.2; until then, pycangui
-from master. There are no releases yet.
+from master.
 
 ## Developing
 
@@ -28,9 +32,11 @@ python -m venv .venv
 ```
 
 `build/build.py` builds a2ltool with cargo (Rust 1.85 or later, for its 2024 edition) and puts
-it, with its licence files, in `a2lgen/bin`. On macOS it builds for Apple silicon and Intel and
-joins them into one program: `rustup target add aarch64-apple-darwin x86_64-apple-darwin`
-first. a2ltool's own test files are in Git LFS and are not needed.
+it, with its licence files, in `a2lgen/bin`, built to run on any computer of its kind: on
+Windows with the C runtime linked in; on Linux against musl, statically (`rustup target add
+x86_64-unknown-linux-musl` first); on macOS for Apple silicon and Intel joined into one program
+(`rustup target add aarch64-apple-darwin x86_64-apple-darwin` first). a2ltool's own test files
+are in Git LFS and are not needed.
 
 - `a2lgen/`: the plugin, as pycangui loads it: `a2ltool.py` runs a2ltool, with its arguments in
   a response file so a long selection is not cut short by Windows' command line; `pane.py` is
@@ -38,6 +44,19 @@ first. a2ltool's own test files are in Git LFS and are not needed.
 - `external/a2ltool`: a2ltool, a submodule at a release tag, moved on purpose.
 - `tests/`: a2ltool run as the plugin runs it, and the plugin in a pycangui window, on
   `tests/data/demo.elf` (built from `demo.c` by `gcc -g -O0`).
+
+## Releasing
+
+1. Set `VERSION` in `a2lgen/plugin.py`, commit and push.
+2. Push an annotated tag `v<VERSION>`. The CI builds and tests a2ltool on each system, packs
+   the three into `a2lgen-<VERSION>.zip` (`build/pack.py`), attests it and makes the release.
+3. Write `plugins.json` from the release's zip and commit it -- the zip is not the same from
+   one build to the next, so it is listed as released:
+
+   ```
+   gh release download v<VERSION> --pattern "*.zip" --dir dist
+   python build/pack.py --list dist/a2lgen-<VERSION>.zip
+   ```
 
 ## Licence
 

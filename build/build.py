@@ -10,6 +10,13 @@ macOS it is built for Apple silicon and for Intel and the two joined into one
 program with lipo, so one plugin runs on either; the two targets must be
 installed (``rustup target add aarch64-apple-darwin x86_64-apple-darwin``).
 
+What is built must run on any computer of its kind, not just the one it was
+built on. On Windows the C runtime is linked in (``crt-static``), so no Visual
+C++ redistributable is needed; on Linux it is built against musl and linked
+statically, so it does not depend on the glibc of the system that built it
+(``rustup target add x86_64-unknown-linux-musl``). macOS has its runtime on
+every Mac.
+
 Cargo's output goes to build/target rather than into the submodule, which stays
 as it was checked out. a2ltool's two licence files go into bin beside it: the
 plugin carries a2ltool, so it carries its licence.
@@ -25,13 +32,14 @@ ROOT = Path(__file__).resolve().parents[1]
 SOURCE = ROOT / "external" / "a2ltool"
 TARGET = ROOT / "build" / "target"
 BIN = ROOT / "a2lgen" / "bin"
-EXE = ".exe" if sys.platform == "win32" else ""
+#: The program's name in bin, for each system: as a2lgen/a2ltool.py has it.
+PROGRAMS = {"win32": "a2ltool.exe", "linux": "a2ltool", "darwin": "a2ltool-macos"}
 #: Both kinds of Mac, joined into one program.
 MAC_TARGETS = ("aarch64-apple-darwin", "x86_64-apple-darwin")
 LICENCES = ("LICENSE-MIT", "LICENSE-APACHE")
 
 
-def cargo(*args: str) -> None:
+def cargo(*args: str, rustflags: str = "") -> None:
     command = [
         "cargo",
         "build",
@@ -40,23 +48,39 @@ def cargo(*args: str) -> None:
         "--manifest-path",
         str(SOURCE / "Cargo.toml"),
     ]
-    subprocess.run(
-        [*command, *args], check=True, env={**os.environ, "CARGO_TARGET_DIR": str(TARGET)}
+    env = {**os.environ, "CARGO_TARGET_DIR": str(TARGET)}
+    if rustflags:
+        # With --target given, these apply to the program only, not to the build
+        # scripts and macros cargo runs on this computer.
+        env["RUSTFLAGS"] = rustflags
+    subprocess.run([*command, *args], check=True, env=env)
+
+
+def host() -> str:
+    """The target triple of this computer, as rustc gives it."""
+    about = subprocess.run(["rustc", "-vV"], check=True, capture_output=True, text=True).stdout
+    return next(
+        line.split(":", 1)[1].strip() for line in about.splitlines() if line.startswith("host:")
     )
 
 
 def build() -> Path:
     """Build it, and answer where the program is."""
-    if sys.platform != "darwin":
-        cargo()
-        return TARGET / "release" / f"a2ltool{EXE}"
-    built = []
-    for target in MAC_TARGETS:
-        cargo("--target", target)
-        built.append(TARGET / target / "release" / "a2ltool")
-    joined = TARGET / "a2ltool-universal"
-    subprocess.run(["lipo", "-create", "-output", str(joined), *map(str, built)], check=True)
-    return joined
+    if sys.platform == "darwin":
+        built = []
+        for target in MAC_TARGETS:
+            cargo("--target", target)
+            built.append(TARGET / target / "release" / "a2ltool")
+        joined = TARGET / "a2ltool-universal"
+        subprocess.run(["lipo", "-create", "-output", str(joined), *map(str, built)], check=True)
+        return joined
+    target = host()
+    if sys.platform == "win32":
+        cargo("--target", target, rustflags="-C target-feature=+crt-static")
+        return TARGET / target / "release" / "a2ltool.exe"
+    target = target.replace("-gnu", "-musl")
+    cargo("--target", target)
+    return TARGET / target / "release" / "a2ltool"
 
 
 def main() -> int:
@@ -64,7 +88,7 @@ def main() -> int:
         sys.exit("external/a2ltool is empty: git submodule update --init")
     program = build()
     BIN.mkdir(parents=True, exist_ok=True)
-    placed = BIN / f"a2ltool{EXE}"
+    placed = BIN / PROGRAMS.get(sys.platform, "a2ltool")
     shutil.copy2(program, placed)
     placed.chmod(placed.stat().st_mode | 0o755)
     for name in LICENCES:
