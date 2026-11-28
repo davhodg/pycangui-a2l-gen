@@ -1,21 +1,29 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: 2026 davhodg
-"""The A2L generator pane: an ELF in, an A2L out, and a2ltool's word on it.
+"""The A2L generator pane: the ELF's variables, which go into the A2L and how, and a2ltool.
 
-Three things, each one run of a2ltool: create an A2L from the ELF with the
-variables whose names match, update an A2L after the ELF was rebuilt, and check
-an A2L. What a2ltool printed is shown beneath, as it printed it.
+The ELF's variables are listed in a tree -- a structure's members under it --
+read by a2ltool itself, so the names are the ones it takes. Each can be made a
+measurement or a characteristic, with a conversion (factor and offset), a unit,
+limits and a description, edited in place.
 
-The choice of variables is by regular expression for now -- what a2ltool takes
-on its command line. A tree of the ELF's variables to choose from comes later.
+What is chosen is kept in the configuration, a file of a2ltool's own source
+comments (see config.py), with a response file beside it holding the whole
+command. Create runs that response file, as a build would, so the A2L can be
+made the same way with no pycangui: ``a2ltool @name_a2l.args`` in its folder.
 """
 
 from __future__ import annotations
 
+import re
+import tempfile
+from dataclasses import replace
 from pathlib import Path
 
 from PySide6.QtCore import Qt
+from PySide6.QtGui import QGuiApplication
 from PySide6.QtWidgets import (
+    QAbstractItemView,
     QCheckBox,
     QComboBox,
     QFileDialog,
@@ -26,21 +34,58 @@ from PySide6.QtWidgets import (
     QMessageBox,
     QPlainTextEdit,
     QPushButton,
+    QSplitter,
+    QTreeWidget,
+    QTreeWidgetItem,
     QVBoxLayout,
     QWidget,
 )
 
-from .a2ltool import UPDATE_TYPES, Run, Selection, check_args, create_args, update_args
+from . import config as cfg
+from .a2ltool import (
+    UPDATE_TYPES,
+    Run,
+    Variable,
+    check_args,
+    listing_args,
+    read_listing,
+    update_args,
+    write_response,
+)
 
 ELF_FILTER = "ELF files (*.elf *.out *.axf *.abs *.exe);;All files (*)"
 A2L_FILTER = "A2L files (*.a2l);;All files (*)"
+CONFIG_FILTER = "a2ltool source comments (*.h *.c *.txt);;All files (*)"
 #: What each field is kept under in the plugin's settings.
-KEPT = ("elf", "a2l", "measurements", "characteristics")
+KEPT = ("elf", "a2l", "config")
+
+#: The tree's columns.
+COLUMNS = ("Name", "As", "Type", "Factor", "Offset", "Unit", "Minimum", "Maximum", "Description")
+NAME, AS, TYPE, FACTOR, OFFSET, UNIT, LOW, HIGH, DESCRIPTION = range(len(COLUMNS))
+#: The columns edited in place, and the Item field each one is.
+EDITED = {FACTOR: "factor", OFFSET: "offset", UNIT: "unit", LOW: "low", HIGH: "high",
+          DESCRIPTION: "description"}  # fmt: skip
+#: How each kind is shown.
+SHOWN = {"MEASURE": "Measurement", "PARAMETER": "Characteristic"}
+BY_HAND = "By hand"
+#: The group for variables in the configuration that the ELF does not have.
+MISSING = "Not in the ELF"
 
 
-def regexes(text: str) -> tuple[str, ...]:
-    """The regular expressions typed in a box, one per line, blank lines left out."""
-    return tuple(line.strip() for line in text.splitlines() if line.strip())
+def default_config(a2l: Path) -> Path:
+    """Where the configuration goes if nobody said: beside the A2L, ``x.a2l`` -> ``x_a2l.h``."""
+    return a2l.with_name(f"{a2l.stem}_a2l.h")
+
+
+def matcher(text: str):
+    """A test of a name against the filter: a regular expression, any case; or
+    the text itself if it is not one."""
+    try:
+        pattern = re.compile(text, re.IGNORECASE)
+    except re.error:
+        lowered = text.lower()
+        return lambda name: lowered in name.lower()
+    return lambda name: pattern.search(name) is not None
 
 
 class A2lGenView(QWidget):
@@ -49,26 +94,70 @@ class A2lGenView(QWidget):
         self.app = app
         self.run = Run(folder, self)
         self.run.finished.connect(self._done)
+        self.lister = Run(folder, self)
+        self.lister.finished.connect(self._listed)
         #: What the last run was, and what it ended with; None before the first.
         self.last: tuple[str, int] | None = None
         self._doing = ""
+        #: The ELF's variables by name, as a2ltool listed them.
+        self.variables: dict[str, Variable] = {}
+        self.config = cfg.Config()
+        #: The tree's row for each variable, by name.
+        self.rows: dict[str, QTreeWidgetItem] = {}
+        self._listing: Path | None = None
+        self._wanted: Path | None = None
+        self._scratch: tempfile.TemporaryDirectory | None = None
+        self._filling = False
 
         self.elf = QLineEdit()
         self.elf.setToolTip("The program built for the ECU, with its debug information (DWARF).")
         self.a2l = QLineEdit()
         self.a2l.setToolTip("The A2L file: written by Create, updated by Update, read by Check.")
-        self.measurements = QPlainTextEdit()
-        self.measurements.setToolTip(
-            "Variables to add as measurements, read while the ECU runs: a regular expression\n"
-            "on their names, one per line. ^sensor_ takes every name starting sensor_."
+        self.config_path = QLineEdit()
+        self.config_path.setToolTip(
+            "Which variables go into the A2L and how, kept as a2ltool's source comments,\n"
+            "with the command beside it (.args): a build makes the same A2L with\n"
+            "a2ltool @<name>.args, run in this file's folder."
         )
-        self.characteristics = QPlainTextEdit()
-        self.characteristics.setToolTip(
-            "Variables to add as characteristics, calibrated in the ECU: as for measurements."
+        browse = []
+        for chooser in (self._choose_elf, self._choose_a2l, self._choose_config):
+            button = QPushButton("Browse...")
+            button.clicked.connect(chooser)
+            browse.append(button)
+
+        self.filter = QLineEdit()
+        self.filter.setPlaceholderText("Filter: a regular expression on the name")
+        self.filter.textChanged.connect(self._apply_filter)
+        self.chosen_only = QCheckBox("Chosen only")
+        self.chosen_only.toggled.connect(self._apply_filter)
+        self.read_button = app.with_icon(QPushButton("Read ELF"), "read")
+        self.read_button.setToolTip("List the ELF's variables again, after a rebuild.")
+        self.read_button.clicked.connect(self.list_variables)
+        self.measure_button = QPushButton("Measurement")
+        self.measure_button.setToolTip("Make the selected variables measurements, read as it runs.")
+        self.measure_button.clicked.connect(lambda: self.choose("MEASURE"))
+        self.parameter_button = QPushButton("Characteristic")
+        self.parameter_button.setToolTip("Make the selected variables characteristics, calibrated.")
+        self.parameter_button.clicked.connect(lambda: self.choose("PARAMETER"))
+        self.leave_button = QPushButton("Leave out")
+        self.leave_button.setToolTip("Take the selected variables out of the A2L.")
+        self.leave_button.clicked.connect(lambda: self.choose(None))
+        self.count = QLabel()
+
+        self.tree = QTreeWidget()
+        self.tree.setHeaderLabels(COLUMNS)
+        self.tree.setSelectionMode(QAbstractItemView.ExtendedSelection)
+        self.tree.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        self.tree.setAlternatingRowColors(True)
+        self.tree.setUniformRowHeights(True)
+        self.tree.itemDoubleClicked.connect(self._edit)
+        self.tree.itemChanged.connect(self._changed)
+        self.tree.header().resizeSection(NAME, 220)
+        self.tree.setToolTip(
+            "Double-click a chosen variable's factor, offset, unit, limits or description\n"
+            "to change it. Limits are physical: in the unit, after the conversion."
         )
-        for box in (self.measurements, self.characteristics):
-            box.setFont(app.mono_font())
-            box.setMaximumHeight(80)
+
         self.update_kind = QComboBox()
         for kind in UPDATE_TYPES:
             self.update_kind.addItem(kind.capitalize(), kind)
@@ -80,13 +169,10 @@ class A2lGenView(QWidget):
         self.strict.setToolTip(
             "Anything inconsistent at all is an error, not only what breaks the file."
         )
-
-        browse_elf = QPushButton("Browse...")
-        browse_elf.clicked.connect(self._choose_elf)
-        browse_a2l = QPushButton("Browse...")
-        browse_a2l.clicked.connect(self._choose_a2l)
         self.create_button = app.with_icon(QPushButton("Create"), "write")
-        self.create_button.setToolTip("Write a new A2L from the ELF, with the variables chosen.")
+        self.create_button.setToolTip(
+            "Write a new A2L from the ELF and the configuration, as a2ltool @<name>.args does."
+        )
         self.create_button.clicked.connect(self.create)
         self.update_button = app.with_icon(QPushButton("Update"), "switch")
         self.update_button.setToolTip("Bring the A2L up to date with the ELF after a rebuild.")
@@ -94,6 +180,11 @@ class A2lGenView(QWidget):
         self.check_button = app.with_icon(QPushButton("Check"), "read")
         self.check_button.setToolTip("Check the A2L.")
         self.check_button.clicked.connect(self.check)
+        self.command_button = QPushButton("Copy command")
+        self.command_button.setToolTip(
+            "Copy the command that makes the A2L without pycangui, for a build or a release."
+        )
+        self.command_button.clicked.connect(self.copy_command)
         self.stop_button = app.with_icon(QPushButton("Stop"), "stop")
         self.stop_button.clicked.connect(self.run.stop)
         self.status = QLabel()
@@ -104,16 +195,28 @@ class A2lGenView(QWidget):
         self.output.setLineWrapMode(QPlainTextEdit.NoWrap)
 
         files = QGridLayout()
-        files.addWidget(QLabel("ELF"), 0, 0)
-        files.addWidget(self.elf, 0, 1)
-        files.addWidget(browse_elf, 0, 2)
-        files.addWidget(QLabel("A2L"), 1, 0)
-        files.addWidget(self.a2l, 1, 1)
-        files.addWidget(browse_a2l, 1, 2)
-        files.addWidget(QLabel("Measurements"), 2, 0, Qt.AlignTop)
-        files.addWidget(self.measurements, 2, 1, 1, 2)
-        files.addWidget(QLabel("Characteristics"), 3, 0, Qt.AlignTop)
-        files.addWidget(self.characteristics, 3, 1, 1, 2)
+        for row, (label, box) in enumerate(
+            (("ELF", self.elf), ("A2L", self.a2l), ("Configuration", self.config_path))
+        ):
+            files.addWidget(QLabel(label), row, 0)
+            files.addWidget(box, row, 1)
+            files.addWidget(browse[row], row, 2)
+
+        picking = QHBoxLayout()
+        picking.addWidget(self.filter, 1)
+        picking.addWidget(self.chosen_only)
+        picking.addWidget(self.read_button)
+        kinds = QHBoxLayout()
+        for button in (self.measure_button, self.parameter_button, self.leave_button):
+            kinds.addWidget(button)
+        kinds.addStretch(1)
+        kinds.addWidget(self.count)
+        variables = QWidget()
+        column = QVBoxLayout(variables)
+        column.setContentsMargins(0, 0, 0, 0)
+        column.addLayout(picking)
+        column.addLayout(kinds)
+        column.addWidget(self.tree, 1)
 
         buttons = QHBoxLayout()
         buttons.addWidget(self.create_button)
@@ -121,20 +224,30 @@ class A2lGenView(QWidget):
         buttons.addWidget(self.update_kind)
         buttons.addWidget(self.check_button)
         buttons.addWidget(self.strict)
+        buttons.addWidget(self.command_button)
         buttons.addStretch(1)
         buttons.addWidget(self.stop_button)
+        results = QWidget()
+        below = QVBoxLayout(results)
+        below.setContentsMargins(0, 0, 0, 0)
+        below.addLayout(buttons)
+        below.addWidget(self.status)
+        below.addWidget(self.output, 1)
+
+        split = QSplitter(Qt.Vertical)
+        split.addWidget(variables)
+        split.addWidget(results)
+        split.setStretchFactor(0, 3)
+        split.setStretchFactor(1, 1)
 
         layout = QVBoxLayout(self)
         layout.addLayout(files)
-        layout.addLayout(buttons)
-        layout.addWidget(self.status)
-        layout.addWidget(self.output, 1)
+        layout.addWidget(split, 1)
 
         self._restore()
-        for box in (self.elf, self.a2l):
-            box.editingFinished.connect(self._keep)
-        for box in (self.measurements, self.characteristics):
-            box.textChanged.connect(self._keep)
+        self.elf.editingFinished.connect(self._elf_set)
+        self.a2l.editingFinished.connect(self._a2l_set)
+        self.config_path.editingFinished.connect(self._config_set)
         self._enable()
 
     # --- what it was left with -----------------------------------------------------------
@@ -142,21 +255,40 @@ class A2lGenView(QWidget):
         settings = self.app.settings
         self.elf.setText(settings.get("elf", ""))
         self.a2l.setText(settings.get("a2l", ""))
-        self.measurements.setPlainText(settings.get("measurements", ""))
-        self.characteristics.setPlainText(settings.get("characteristics", ""))
+        self.config_path.setText(settings.get("config", ""))
+        self.load_config()
+        self.list_variables()
 
     def _keep(self) -> None:
         settings = self.app.settings
         settings.set("elf", self.elf.text().strip())
         settings.set("a2l", self.a2l.text().strip())
-        settings.set("measurements", self.measurements.toPlainText())
-        settings.set("characteristics", self.characteristics.toPlainText())
+        settings.set("config", self.config_path.text().strip())
+
+    def _path(self, box: QLineEdit) -> Path | None:
+        text = box.text().strip()
+        return Path(text) if text else None
+
+    def _elf_set(self) -> None:
+        self._keep()
+        self.list_variables()
+
+    def _a2l_set(self) -> None:
+        a2l = self._path(self.a2l)
+        if a2l is not None and self._path(self.config_path) is None:
+            self.config_path.setText(str(default_config(a2l)))
+            self.load_config()
+        self._keep()
+
+    def _config_set(self) -> None:
+        self._keep()
+        self.load_config()
 
     def _choose_elf(self) -> None:
         path, _ = QFileDialog.getOpenFileName(self, "ELF file", self.elf.text(), ELF_FILTER)
         if path:
             self.elf.setText(path)
-            self._keep()
+            self._elf_set()
 
     def _choose_a2l(self) -> None:
         path, _ = QFileDialog.getSaveFileName(
@@ -164,15 +296,247 @@ class A2lGenView(QWidget):
         )
         if path:
             self.a2l.setText(path)
-            self._keep()
+            self._a2l_set()
+
+    def _choose_config(self) -> None:
+        path, _ = QFileDialog.getSaveFileName(
+            self,
+            "Configuration",
+            self.config_path.text(),
+            CONFIG_FILTER,
+            options=QFileDialog.DontConfirmOverwrite,
+        )
+        if path:
+            self.config_path.setText(path)
+            self._config_set()
+
+    # --- the configuration ---------------------------------------------------------------
+    def load_config(self) -> None:
+        path = self._path(self.config_path)
+        try:
+            if path is None:
+                self.config = cfg.Config()
+            elif path.is_file():
+                self.config = cfg.Config.read(path)
+            else:
+                self.config = cfg.Config(cfg.header(path))
+        except (OSError, UnicodeDecodeError) as error:
+            self.config = cfg.Config()
+            self.status.setText(f"The configuration could not be read: {error}")
+        self.fill()
+
+    def save(self) -> bool:
+        """The configuration written, with the command beside it if the ELF and A2L are known."""
+        path = self._path(self.config_path)
+        if path is None:
+            self.status.setText("Choose where the configuration is kept.")
+            return False
+        try:
+            self.config.write(path)
+            elf, a2l = self._path(self.elf), self._path(self.a2l)
+            if elf is not None and a2l is not None:
+                write_response(cfg.command(path, elf, a2l), cfg.args_path(path))
+        except OSError as error:
+            self.status.setText(f"The configuration could not be written: {error}")
+            return False
+        return True
+
+    def choose(self, kind: str | None) -> None:
+        """The selected variables, and those under a selected structure that the
+        filter shows, made measurements or characteristics, or left out."""
+        names = self._selected_names()
+        if not names:
+            self.status.setText("Select the variables first.")
+            return
+        skipped = 0
+        for name in names:
+            if name in self.config.by_hand:
+                skipped += 1
+            elif kind is None:
+                self.config.remove(name)
+            elif (item := self.config.items.get(name)) is not None:
+                self.config.set(replace(item, kind=kind))
+            elif (variable := self.variables.get(name)) is not None:
+                data_type = cfg.FROM_A2L.get(variable.data_type)
+                if data_type is None:
+                    skipped += 1
+                    continue
+                self.config.set(cfg.Item(name, kind, data_type, bitmask=variable.bitmask))
+        if self.save():
+            self.status.setText(
+                f"{skipped} left as they were: written by hand, or a type the format does not have."
+                if skipped
+                else ""
+            )
+        for name in names:
+            self._show(name)
+        self._apply_filter()
+        self._count()
+
+    def _selected_names(self) -> list[str]:
+        out: list[str] = []
+        stack = list(self.tree.selectedItems())
+        while stack:
+            row = stack.pop()
+            name = row.data(NAME, Qt.UserRole)
+            if name is not None and name not in out:
+                out.append(name)
+            stack += [row.child(i) for i in range(row.childCount()) if not row.child(i).isHidden()]
+        return out
+
+    # --- the tree ------------------------------------------------------------------------
+    def fill(self) -> None:
+        """The tree made again from the ELF's variables and the configuration."""
+        self._filling = True
+        self.tree.clear()
+        self.rows = {}
+        groups: dict[tuple[str, ...], QTreeWidgetItem] = {}
+
+        def parent_of(path: tuple[str, ...]) -> QTreeWidgetItem | None:
+            if not path:
+                return None
+            if path not in groups:
+                group = QTreeWidgetItem([path[-1]])
+                above = parent_of(path[:-1])
+                (above.addChild if above else self.tree.addTopLevelItem)(group)
+                groups[path] = group
+            return groups[path]
+
+        names = set(self.variables) | set(self.config.items) | self.config.by_hand
+        for name in sorted(names):
+            parts = tuple(name.split("."))
+            where = parts[:-1] if name in self.variables else (MISSING, *parts[:-1])
+            row = QTreeWidgetItem([parts[-1]])
+            row.setData(NAME, Qt.UserRole, name)
+            row.setToolTip(NAME, name)
+            above = parent_of(where)
+            (above.addChild if above else self.tree.addTopLevelItem)(row)
+            self.rows[name] = row
+            self._show(name)
+        self._filling = False
+        self._apply_filter()
+        self._count()
+
+    def _show(self, name: str) -> None:
+        row = self.rows.get(name)
+        if row is None:
+            return
+        self._filling, was = True, self._filling
+        variable = self.variables.get(name)
+        item = self.config.items.get(name)
+        kind = BY_HAND if name in self.config.by_hand else SHOWN.get(item.kind) if item else ""
+        row.setText(AS, kind)
+        shape = "".join(f"[{n}]" for n in variable.dims) if variable else ""
+        row.setText(TYPE, f"{variable.data_type}{shape}" if variable else "")
+        for column, field in EDITED.items():
+            row.setText(column, getattr(item, field) if item else "")
+        flags = row.flags() | Qt.ItemIsEditable if item else row.flags() & ~Qt.ItemIsEditable
+        row.setFlags(flags)
+        self._filling = was
+
+    def _edit(self, row: QTreeWidgetItem, column: int) -> None:
+        name = row.data(NAME, Qt.UserRole)
+        if name in self.config.items and column in EDITED:
+            self.tree.editItem(row, column)
+
+    def _changed(self, row: QTreeWidgetItem, column: int) -> None:
+        if self._filling or column not in EDITED:
+            return
+        name = row.data(NAME, Qt.UserRole)
+        item = self.config.items.get(name)
+        if item is None:
+            return
+        changed = replace(item, **{EDITED[column]: row.text(column).strip()})
+        if column in (LOW, HIGH) and bool(changed.low) != bool(changed.high):
+            # One limit given: the other is the type's own, so a cell at a time works.
+            low, high = cfg.type_limits(changed)
+            changed = replace(changed, low=changed.low or low, high=changed.high or high)
+        if problem := changed.problem():
+            self.status.setText(f"{name}: {problem}.")
+            self._show(name)
+            return
+        self.config.set(changed)
+        self._show(name)
+        if self.save():
+            self.status.setText("")
+
+    def _apply_filter(self) -> None:
+        test = matcher(self.filter.text().strip())
+        only = self.chosen_only.isChecked()
+        filtering = bool(self.filter.text().strip()) or only
+
+        def walk(row: QTreeWidgetItem) -> bool:
+            name = row.data(NAME, Qt.UserRole)
+            if name is not None and row.childCount() == 0:
+                chosen = name in self.config.items or name in self.config.by_hand
+                shown = test(name) and (chosen or not only)
+            else:
+                shown = False
+                for i in range(row.childCount()):
+                    shown = walk(row.child(i)) or shown
+                row.setExpanded(filtering and shown)
+            row.setHidden(not shown)
+            return shown
+
+        for i in range(self.tree.topLevelItemCount()):
+            walk(self.tree.topLevelItem(i))
+
+    def _count(self) -> None:
+        kinds = [item.kind for item in self.config.items.values()]
+        measures, parameters = kinds.count("MEASURE"), kinds.count("PARAMETER")
+        self.count.setText(
+            f"{measures} measurement{'s' * (measures != 1)}, "
+            f"{parameters} characteristic{'s' * (parameters != 1)}"
+            + (f", {len(self.config.by_hand)} by hand" if self.config.by_hand else "")
+        )
+
+    # --- listing the ELF's variables -----------------------------------------------------
+    def list_variables(self) -> None:
+        elf = self._path(self.elf)
+        if elf is None or not elf.is_file():
+            self.variables = {}
+            self.fill()
+            return
+        self._wanted = elf
+        if self.lister.running:
+            self.lister.stop()  # _listed starts again with the one wanted
+            return
+        self._list(elf)
+
+    def _list(self, elf: Path) -> None:
+        self._listing = elf
+        self._scratch = tempfile.TemporaryDirectory(prefix="a2lgen-list-")
+        self.status.setText("Reading the ELF's variables...")
+        self.lister.start(listing_args(elf, Path(self._scratch.name) / "all.a2l"))
+        self._enable()
+
+    def _listed(self, code: int, output: str) -> None:
+        scratch, self._scratch = self._scratch, None
+        listed = Path(scratch.name) / "all.a2l" if scratch is not None else None
+        if self._wanted is not None and self._wanted != self._listing:
+            if scratch is not None:
+                scratch.cleanup()
+            self._list(self._wanted)
+            return
+        if code == 0 and listed is not None and listed.is_file():
+            self.variables = {v.name: v for v in read_listing(listed.read_text(encoding="utf-8"))}
+            self.status.setText(f"{len(self.variables)} variables in the ELF.")
+        else:
+            self.variables = {}
+            self.output.setPlainText(output)
+            self.status.setText(f"The ELF's variables could not be read (exit code {code}).")
+        if scratch is not None:
+            scratch.cleanup()
+        self.fill()
+        self._enable()
 
     # --- running a2ltool -----------------------------------------------------------------
     def _paths(self, need_elf: bool) -> tuple[Path, Path] | None:
-        elf, a2l = Path(self.elf.text().strip()), Path(self.a2l.text().strip())
-        if need_elf and not elf.is_file():
+        elf, a2l = self._path(self.elf), self._path(self.a2l)
+        if need_elf and (elf is None or not elf.is_file()):
             self.status.setText("Choose the ELF file.")
             return None
-        if not self.a2l.text().strip():
+        if a2l is None:
             self.status.setText("Choose the A2L file.")
             return None
         return elf, a2l
@@ -187,16 +551,19 @@ class A2lGenView(QWidget):
     def create(self) -> None:
         if (paths := self._paths(need_elf=True)) is None:
             return
-        elf, a2l = paths
-        selection = Selection(
-            regexes(self.measurements.toPlainText()), regexes(self.characteristics.toPlainText())
-        )
-        if not selection.args():
-            self.status.setText("Give at least one regular expression for the variables to add.")
+        _elf, a2l = paths
+        if not self.config.items and not self.config.by_hand:
+            self.status.setText("Choose the variables to put in the A2L first.")
+            return
+        if not self.save():
             return
         if a2l.exists() and not self.may_overwrite(a2l):
             return
-        self._start("create", create_args(elf, a2l, selection))
+        self._doing = "create"
+        self.output.clear()
+        self.status.setText("Running a2ltool: create...")
+        self.run.start_file(cfg.args_path(self._path(self.config_path)))
+        self._enable()
 
     def update_a2l(self) -> None:
         if (paths := self._paths(need_elf=True)) is None:
@@ -215,6 +582,17 @@ class A2lGenView(QWidget):
             self.status.setText("There is no A2L there to check.")
             return
         self._start("check", check_args(a2l, self.strict.isChecked()))
+
+    def command_text(self) -> str:
+        """The command that makes the A2L as Create does, with no pycangui."""
+        args = cfg.args_path(self._path(self.config_path))
+        return f'cd "{args.parent}"\na2ltool @{args.name}'
+
+    def copy_command(self) -> None:
+        if self._paths(need_elf=True) is None or not self.save():
+            return
+        QGuiApplication.clipboard().setText(self.command_text())
+        self.status.setText("Copied: run it where a2ltool 3.4.2 is installed.")
 
     def _start(self, doing: str, args: list[str]) -> None:
         self._doing = doing
@@ -239,7 +617,9 @@ class A2lGenView(QWidget):
         for button in (self.create_button, self.update_button, self.check_button):
             button.setEnabled(idle)
         self.stop_button.setEnabled(not idle)
+        self.read_button.setEnabled(not self.lister.running)
 
     def shutdown(self) -> None:
         """A run left going when the pane goes is stopped: nobody would see what came of it."""
         self.run.stop()
+        self.lister.stop()

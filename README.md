@@ -7,10 +7,46 @@ The work is done by [a2ltool](https://github.com/DanielT/a2ltool), which the plu
 built from the release this repository's submodule is pinned to. The plugin is the pane over
 it: which ELF, which A2L, which variables, and what a2ltool said.
 
-**Early work.** What there is now: choose the variables by regular expressions on their names
--- measurements and characteristics separately -- then *Create*, *Update* (full, or addresses
-only) and *Check* (strict or not). A tree of the ELF's variables to choose from, with a
-conversion, unit and limits for each, comes next.
+The pane lists the ELF's variables in a tree, a structure's members under it, as a2ltool reads
+them. Filter them by a regular expression, make the ones wanted measurements or
+characteristics, and give each a conversion (factor and offset), a unit, limits and a
+description. Then *Create*, *Update* (full, or addresses only) and *Check* (strict or not).
+
+## The configuration, and making the A2L without pycangui
+
+What goes into the A2L is kept in a file of a2ltool's own: the special comments it reads with
+`--from-source`, in the format of Vector's ASAP2 Creator. By default it sits beside the A2L,
+`demo.a2l` -> `demo_a2l.h`, one block per variable:
+
+```c
+/*
+@@ SYMBOL = meas_battery_mv
+@@ A2L_TYPE = MEASURE
+@@ DATA_TYPE = UWORD [0 ... 15]
+@@ CONVERSION = LINEAR 0.001 0 "V"
+@@ DESCRIPTION = "Battery voltage"
+@@ END
+*/
+```
+
+Limits are physical, in the unit after the conversion. Beside it the pane keeps the whole
+command as an a2ltool response file, `demo_a2l.args`, with paths as seen from that folder.
+*Create* runs that file, and so can a build or a release, with no pycangui:
+
+```
+cd <the configuration's folder>
+a2ltool @demo_a2l.args
+```
+
+That is `a2ltool --create --elffile <ELF> --from-source demo_a2l.h --update FULL --check --output
+<A2L>`: the variables from the configuration, their addresses, types and array sizes from the
+ELF, and the result checked. Keep both files with the ECU's source. a2ltool for the build
+machine: its [releases](https://github.com/DanielT/a2ltool/releases), `cargo install a2ltool`,
+or `pip install a2ltool`. The plugin carries 3.4.2.
+
+The file can be edited by hand too. The pane edits only the blocks it writes, one symbol each
+with the lines above. Anything else is left as it is and shown as written by hand: other
+definitions, text outside the comments, and a block with a FORMULA or TABLE conversion.
 
 ## Installing
 
@@ -39,8 +75,8 @@ x86_64-unknown-linux-musl` first); on macOS for Apple silicon and Intel joined i
 are in Git LFS and are not needed.
 
 - `a2lgen/`: the plugin, as pycangui loads it: `a2ltool.py` runs a2ltool, with its arguments in
-  a response file so a long selection is not cut short by Windows' command line; `pane.py` is
-  the pane.
+  a response file so a long selection is not cut short by Windows' command line, and lists the
+  ELF's variables; `config.py` reads and writes the configuration; `pane.py` is the pane.
 - `external/a2ltool`: a2ltool, a submodule at a release tag, moved on purpose.
 - `tests/`: a2ltool run as the plugin runs it, and the plugin in a pycangui window, on
   `tests/data/demo.elf` (built from `demo.c` by `gcc -g -O0`).

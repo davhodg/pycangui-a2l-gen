@@ -13,6 +13,7 @@ it says is shown as it said it: the pane does not try to read meaning into it.
 
 from __future__ import annotations
 
+import re
 import sys
 import tempfile
 from dataclasses import dataclass
@@ -62,26 +63,50 @@ def write_response(args: list[str], path: Path) -> Path:
 
 
 @dataclass(frozen=True)
-class Selection:
-    """Which of the ELF's variables to put in the A2L, as a2ltool chooses them:
-    by regular expression on their names. A measurement is read while the ECU
-    runs; a characteristic is a value calibrated in it."""
+class Variable:
+    """One of the ELF's variables, as a2ltool sees it: a structure's members are
+    each one, by their path (``motor.speed``); an array is one, with its size."""
 
-    measurements: tuple[str, ...] = ()
-    characteristics: tuple[str, ...] = ()
-
-    def args(self) -> list[str]:
-        out: list[str] = []
-        for regex in self.measurements:
-            out += ["--measurement-regex", regex]
-        for regex in self.characteristics:
-            out += ["--characteristic-regex", regex]
-        return out
+    name: str
+    #: Its A2L data type (UWORD, FLOAT32_IEEE, ...).
+    data_type: str
+    address: int
+    dims: tuple[int, ...] = ()
+    bitmask: str = ""
 
 
-def create_args(elf: Path, output: Path, selection: Selection) -> list[str]:
-    """A new A2L from the ELF, with the variables chosen."""
-    return ["--create", "--elffile", str(elf), *selection.args(), "--output", str(output)]
+def listing_args(elf: Path, output: Path) -> list[str]:
+    """Every variable in the ELF written into an A2L, for the pane to list.
+
+    a2ltool has no option to list them, so it is asked to make each one a
+    measurement; the names it writes are then exactly the ones it takes back.
+    """
+    return ["--create", "--elffile", str(elf), "--measurement-regex", ".*", "--output", str(output)]
+
+
+_MEASUREMENT = re.compile(
+    r'/begin MEASUREMENT\s+(\S+)\s+"(?:[^"\\]|\\.)*"\s+(\S+)(.*?)/end MEASUREMENT', re.DOTALL
+)
+
+
+def read_listing(text: str) -> list[Variable]:
+    """The variables in an A2L written by ``listing_args``, by name."""
+    out = []
+    for match in _MEASUREMENT.finditer(text):
+        name, data_type, rest = match.groups()
+        address = re.search(r"\bECU_ADDRESS\s+(\S+)", rest)
+        dims = re.search(r"\bMATRIX_DIM((?:\s+\d+)+)", rest)
+        mask = re.search(r"\bBIT_MASK\s+(\S+)", rest)
+        out.append(
+            Variable(
+                name,
+                data_type,
+                int(address.group(1), 0) if address else 0,
+                tuple(int(n) for n in dims.group(1).split()) if dims else (),
+                mask.group(1) if mask else "",
+            )
+        )
+    return sorted(out, key=lambda variable: variable.name)
 
 
 def update_args(a2l: Path, elf: Path, output: Path, kind: str = "FULL") -> list[str]:
@@ -119,14 +144,25 @@ class Run(QObject):
         if self._process is not None:
             raise RuntimeError("a2ltool is already running")
         self._scratch = tempfile.TemporaryDirectory(prefix="a2lgen-")
-        response = write_response(args, Path(self._scratch.name) / "args.txt")
+        self._launch(write_response(args, Path(self._scratch.name) / "args.txt"), None)
+
+    def start_file(self, response: Path) -> None:
+        """a2ltool run on a response file that is kept, in the response file's
+        folder -- the way a build runs it, so its relative paths are the same."""
+        if self._process is not None:
+            raise RuntimeError("a2ltool is already running")
+        self._launch(Path(response).resolve(), Path(response).resolve().parent)
+
+    def _launch(self, response: Path, folder: Path | None) -> None:
         self._output = []
         process = self._process = QProcess(self)
         process.setProcessChannelMode(QProcess.MergedChannels)
         process.readyReadStandardOutput.connect(self._read)
         process.finished.connect(self._finished)
         process.errorOccurred.connect(self._failed)
-        process.start(str(program(self.folder)), [f"@{response}"])
+        if folder is not None:
+            process.setWorkingDirectory(str(folder))
+        process.start(str(program(self.folder)), [f"@{response.name if folder else response}"])
 
     def stop(self) -> None:
         if self._process is not None:

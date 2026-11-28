@@ -14,9 +14,12 @@ from pathlib import Path
 import pytest
 from pycangui.core import plugin_package
 from pycangui.ui.main_window import MainWindow
-from PySide6.QtCore import QSettings
+from PySide6.QtCore import QSettings, Qt
+from PySide6.QtGui import QGuiApplication
 
 from a2lgen import a2ltool
+from a2lgen.config import Config, Item
+from a2lgen.pane import AS, BY_HAND, FACTOR, HIGH, LOW, MISSING, UNIT
 
 ROOT = Path(__file__).resolve().parents[1]
 ELF = Path(__file__).parent / "data" / "demo.elf"
@@ -62,17 +65,34 @@ def finished(app, view, doing: str) -> int:
     return view.last[1]
 
 
-def chosen(view, tmp_path, measurements="^meas_", characteristics="^cal_") -> Path:
-    out = tmp_path / "demo.a2l"
+def files(app, view, tmp_path) -> Path:
+    """The demo ELF, an A2L and its configuration in a folder of their own, the ELF listed."""
+    folder = tmp_path / "ecu"
+    folder.mkdir(exist_ok=True)
+    out = folder / "demo.a2l"
     view.elf.setText(str(ELF))
     view.a2l.setText(str(out))
-    view.measurements.setPlainText(measurements)
-    view.characteristics.setPlainText(characteristics)
+    view._a2l_set()
+    view._elf_set()
+    assert wait_for(app, lambda: not view.lister.running and view.variables)
     return out
 
 
-def measured(a2l: Path) -> set[str]:
-    return set(re.findall(r"/begin MEASUREMENT\s+(\S+)", a2l.read_text(encoding="utf-8")))
+def select(view, *names: str) -> None:
+    view.tree.clearSelection()
+    for name in names:
+        row = view.rows.get(name)
+        if row is None:  # a structure: its group
+            row = next(r.parent() for n, r in view.rows.items() if n.startswith(f"{name}."))
+        row.setSelected(True)
+
+
+def config_of(view) -> Config:
+    return Config.read(Path(view.config_path.text()))
+
+
+def measured(a2l: Path, block: str = "MEASUREMENT") -> set[str]:
+    return set(re.findall(rf"/begin {block}\s+(\S+)", a2l.read_text(encoding="utf-8")))
 
 
 def test_it_installs_with_a_pane(app, window):
@@ -81,20 +101,98 @@ def test_it_installs_with_a_pane(app, window):
     assert PANE in window.panes.docks
 
 
-def test_create_then_check_from_the_pane(app, view, tmp_path):
-    out = chosen(view, tmp_path)
+def test_the_elfs_variables_are_listed_in_a_tree(app, view, tmp_path):
+    files(app, view, tmp_path)
+    assert {"meas_battery_mv", "meas_motor.speed", "cal_table"} <= set(view.rows)
+    speed = view.rows["meas_motor.speed"]
+    assert speed.parent() is not None and speed.parent().text(0) == "meas_motor"
+    assert view.config_path.text().endswith("demo_a2l.h"), "the configuration beside the A2L"
+
+
+def test_chosen_variables_are_kept_in_the_configuration(app, view, tmp_path):
+    files(app, view, tmp_path)
+    select(view, "meas_battery_mv", "meas_motor")  # a structure: its members
+    view.choose("MEASURE")
+    select(view, "cal_table")
+    view.choose("PARAMETER")
+    kept = config_of(view).items
+    assert {name: item.kind for name, item in kept.items()} == {
+        "meas_battery_mv": "MEASURE",
+        "meas_motor.speed": "MEASURE",
+        "meas_motor.temperature": "MEASURE",
+        "meas_motor.torque": "MEASURE",
+        "cal_table": "PARAMETER",
+    }
+    assert kept["meas_battery_mv"].data_type == "UWORD" and kept["cal_table"].data_type == "SWORD"
+    assert Path(view.config_path.text()).with_suffix(".args").is_file(), "and the command"
+    select(view, "meas_motor")
+    view.choose(None)
+    assert set(config_of(view).items) == {"meas_battery_mv", "cal_table"}
+    assert view.rows["meas_motor.speed"].text(AS) == ""
+
+
+def test_a_selected_structure_takes_only_the_members_the_filter_shows(app, view, tmp_path):
+    files(app, view, tmp_path)
+    view.filter.setText("speed|torque")
+    assert view.rows["meas_motor.temperature"].isHidden()
+    select(view, "meas_motor")
+    view.choose("MEASURE")
+    assert set(config_of(view).items) == {"meas_motor.speed", "meas_motor.torque"}
+    view.filter.setText("")
+    view.chosen_only.setChecked(True)
+    assert view.rows["meas_battery_mv"].isHidden()
+    assert not view.rows["meas_motor.speed"].isHidden()
+
+
+def test_a_cell_edited_is_kept_and_one_that_is_wrong_is_put_back(app, view, tmp_path):
+    files(app, view, tmp_path)
+    select(view, "meas_battery_mv")
+    view.choose("MEASURE")
+    row = view.rows["meas_battery_mv"]
+    row.setText(UNIT, "V")
+    assert config_of(view).items["meas_battery_mv"].unit == "V"
+    row.setText(LOW, "not a number")
+    assert row.text(LOW) == "" and config_of(view).items["meas_battery_mv"].low == ""
+    assert not view.rows["meas_position"].flags() & Qt.ItemIsEditable, "only a chosen one"
+
+
+def test_create_makes_the_a2l_from_the_configuration_and_it_checks(app, view, tmp_path):
+    out = files(app, view, tmp_path)
+    select(view, "meas_battery_mv", "meas_flags")
+    view.choose("MEASURE")
+    select(view, "cal_speed_limit")
+    view.choose("PARAMETER")
+    row = view.rows["meas_battery_mv"]
+    for column, value in ((FACTOR, "0.001"), (UNIT, "V"), (HIGH, "15")):
+        row.setText(column, value)
+    assert row.text(LOW) == "0", "the other limit is the type's own"
+    row.setText(LOW, "1")
+    kept = config_of(view).items["meas_battery_mv"]
+    assert (kept.low, kept.high) == ("1", "15")
     view.create()
     assert not view.create_button.isEnabled() and view.stop_button.isEnabled()
-    assert finished(app, view, "create") == 0
-    assert "meas_battery_mv" in measured(out)
-    assert view.create_button.isEnabled() and not view.stop_button.isEnabled()
-
+    assert finished(app, view, "create") == 0, view.output.toPlainText()
+    assert measured(out) == {"meas_battery_mv", "meas_flags"}
+    assert measured(out, "CHARACTERISTIC") == {"cal_speed_limit"}
+    text = out.read_text(encoding="utf-8")
+    assert re.search(r"COEFFS_LINEAR 0.001 0", text) and re.search(r"MATRIX_DIM 4", text)
     view.check()
     assert finished(app, view, "check") == 0
 
 
+def test_the_command_copied_is_the_one_create_runs(app, view, tmp_path):
+    files(app, view, tmp_path)
+    select(view, "meas_battery_mv")
+    view.choose("MEASURE")
+    view.copy_command()
+    copied = QGuiApplication.clipboard().text()
+    assert "@demo_a2l.args" in copied and str(tmp_path / "ecu") in copied
+
+
 def test_create_asks_before_replacing_an_a2l(app, view, tmp_path, monkeypatch):
-    out = chosen(view, tmp_path)
+    out = files(app, view, tmp_path)
+    select(view, "meas_battery_mv")
+    view.choose("MEASURE")
     out.write_text("mine", encoding="utf-8")
     monkeypatch.setattr(view, "may_overwrite", lambda _path: False)
     view.create()
@@ -105,17 +203,37 @@ def test_create_asks_before_replacing_an_a2l(app, view, tmp_path, monkeypatch):
 
 
 def test_nothing_runs_without_an_elf_or_a_choice_of_variables(app, view, tmp_path):
-    chosen(view, tmp_path, measurements="", characteristics="")
+    files(app, view, tmp_path)
     view.create()
     assert not view.run.running and view.last is None
+    select(view, "meas_battery_mv")
+    view.choose("MEASURE")
     view.elf.setText(str(tmp_path / "missing.elf"))
-    view.measurements.setPlainText("^meas_")
     view.create()
     assert not view.run.running and view.last is None
+
+
+def test_what_the_elf_lacks_and_what_is_written_by_hand_are_shown(app, view, tmp_path):
+    folder = tmp_path / "ecu"
+    folder.mkdir()
+    config = Config(
+        "/*\n@@ SYMBOL = meas_position\n@@ A2L_TYPE = MEASURE\n@@ DATA_TYPE = SLONG\n"
+        '@@ CONVERSION = FORMULA "x*2" "mm"\n@@ END\n*/\n'
+    )
+    config.set(Item("gone_from_the_build", "MEASURE", "UBYTE"))
+    config.write(folder / "demo_a2l.h")
+    files(app, view, tmp_path)
+    assert view.rows["gone_from_the_build"].parent().text(0) == MISSING
+    assert view.rows["meas_position"].text(AS) == BY_HAND
+    select(view, "meas_position")
+    view.choose(None)
+    assert "meas_position" in config_of(view).by_hand, "left to whoever wrote it"
 
 
 def test_update_after_create(app, view, tmp_path):
-    out = chosen(view, tmp_path)
+    out = files(app, view, tmp_path)
+    select(view, "meas_battery_mv", "meas_position")
+    view.choose("MEASURE")
     view.create()
     assert finished(app, view, "create") == 0
     before = measured(out)
@@ -133,12 +251,15 @@ def test_a_failed_check_is_told_with_its_exit_code(app, view, tmp_path):
     assert view.output.toPlainText(), "what a2ltool said is shown"
 
 
-def test_the_fields_are_kept_in_the_workspace(app, window, view, tmp_path):
-    chosen(view, tmp_path)
-    view._keep()
+def test_the_files_are_kept_in_the_workspace(app, window, view, tmp_path):
+    files(app, view, tmp_path)
+    select(view, "meas_battery_mv")
+    view.choose("MEASURE")
     window.plugins.unload("a2lgen")
     window._reload_plugins()
     app.processEvents()
     window.panes.show(PANE)
     again = window.panes.view(PANE)
-    assert again.elf.text() == str(ELF) and again.measurements.toPlainText() == "^meas_"
+    assert again.elf.text() == str(ELF) and again.config_path.text() == view.config_path.text()
+    assert wait_for(app, lambda: not again.lister.running and again.variables)
+    assert again.rows["meas_battery_mv"].text(AS) == "Measurement"

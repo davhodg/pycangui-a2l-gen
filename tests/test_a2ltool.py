@@ -12,7 +12,7 @@ from pathlib import Path
 import pytest
 
 from a2lgen import a2ltool
-from a2lgen.a2ltool import Selection, check_args, create_args, update_args
+from a2lgen.a2ltool import check_args, listing_args, read_listing, update_args
 
 ROOT = Path(__file__).resolve().parents[1]
 FOLDER = ROOT / "a2lgen"
@@ -39,12 +39,11 @@ def names(a2l: Path, block: str) -> set[str]:
     return set(re.findall(rf"/begin {block}\s+(\S+)", a2l.read_text(encoding="utf-8")))
 
 
-def test_a_selection_is_one_option_per_regular_expression():
-    chosen = Selection(measurements=("^meas_", "^x$"), characteristics=("^cal_",))
-    assert chosen.args() == [
-        "--measurement-regex", "^meas_", "--measurement-regex", "^x$",
-        "--characteristic-regex", "^cal_",
-    ]  # fmt: skip
+def listed(tmp_path: Path):
+    out = tmp_path / "all.a2l"
+    done = run(listing_args(ELF, out), tmp_path)
+    assert done.returncode == 0, done.stdout
+    return {variable.name: variable for variable in read_listing(out.read_text(encoding="utf-8"))}
 
 
 def test_update_takes_only_what_a2ltool_takes():
@@ -53,31 +52,20 @@ def test_update_takes_only_what_a2ltool_takes():
         update_args(Path("a.a2l"), Path("b.elf"), Path("a.a2l"), "SOME")
 
 
-def test_create_puts_in_the_variables_chosen_and_no_others(tmp_path):
-    out = tmp_path / "demo.a2l"
-    chosen = Selection(("^meas_battery", "^meas_position$"), ("^cal_",))
-    done = run(create_args(ELF, out, chosen), tmp_path)
-    assert done.returncode == 0, done.stdout
-    assert names(out, "MEASUREMENT") == {"meas_battery_mv", "meas_position"}
-    assert {"cal_speed_limit", "cal_gain"} <= names(out, "CHARACTERISTIC")
+def test_every_variable_is_listed_with_its_type_size_and_address(tmp_path):
+    found = listed(tmp_path)
+    assert {"meas_battery_mv", "meas_motor.speed", "meas_motor.torque", "cal_table"} <= set(found)
+    assert "meas_motor" not in found, "a structure is its members"
+    assert found["meas_flags"].data_type == "UBYTE" and found["meas_flags"].dims == (4,)
+    assert found["cal_gain"].data_type == "FLOAT32_IEEE" and found["cal_gain"].dims == ()
+    assert found["meas_motor.torque"].address == found["meas_motor.speed"].address + 2
 
 
-def test_paths_and_expressions_reach_a2ltool_as_written(tmp_path):
-    """Spaces, backslashes and quotes through the response file: a Windows path,
-    and a regular expression with an escape, a double quote and a backslash at
-    its end -- the cases the rules for a quoted argument treat differently."""
+def test_paths_reach_a2ltool_as_written(tmp_path):
+    """Spaces and quotes in a path, through the response file."""
     where = tmp_path / "with space 'and quotes'"
     where.mkdir()
-    out = where / "out.a2l"
-    done = run(create_args(ELF, out, Selection((r'^meas_\w+_mv$|"x\\',))), tmp_path)
-    assert done.returncode == 0, done.stdout
-    assert names(out, "MEASUREMENT") == {"meas_battery_mv"}
-
-
-def test_what_create_wrote_passes_a_strict_check(tmp_path):
-    out = tmp_path / "demo.a2l"
-    assert run(create_args(ELF, out, Selection(("^meas_",), ("^cal_",))), tmp_path).returncode == 0
-    assert run(check_args(out), tmp_path).returncode == 0
+    assert "meas_battery_mv" in listed(where)
 
 
 def test_a_broken_a2l_fails_the_check(tmp_path):
@@ -87,9 +75,21 @@ def test_a_broken_a2l_fails_the_check(tmp_path):
 
 
 def test_update_keeps_the_variables_and_writes_the_file(tmp_path):
-    out = tmp_path / "demo.a2l"
-    assert run(create_args(ELF, out, Selection(("^meas_",))), tmp_path).returncode == 0
+    out = tmp_path / "all.a2l"
+    assert run(listing_args(ELF, out), tmp_path).returncode == 0
     before = names(out, "MEASUREMENT")
     updated = tmp_path / "updated.a2l"
     assert run(update_args(out, ELF, updated), tmp_path).returncode == 0
     assert names(updated, "MEASUREMENT") == before
+    assert run(check_args(updated), tmp_path).returncode == 0
+
+
+def test_arguments_reach_a2ltool_as_written(tmp_path):
+    """Backslashes and double quotes through the response file: a regular expression
+    with an escape, a double quote and a backslash at its end -- the cases the
+    rules for a quoted argument treat differently."""
+    out = tmp_path / "out.a2l"
+    regex = r'^meas_\w+_mv$|"x\\'
+    args = ["--create", "--elffile", str(ELF), "--measurement-regex", regex, "--output", str(out)]
+    assert run(args, tmp_path).returncode == 0
+    assert names(out, "MEASUREMENT") == {"meas_battery_mv"}
