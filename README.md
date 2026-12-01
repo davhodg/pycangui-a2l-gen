@@ -1,5 +1,10 @@
 # pycangui-a2l-gen
 
+[![CI](https://github.com/davhodg/pycangui-a2l-gen/actions/workflows/ci.yml/badge.svg)](https://github.com/davhodg/pycangui-a2l-gen/actions/workflows/ci.yml)
+[![release](https://img.shields.io/github/v/release/davhodg/pycangui-a2l-gen)](https://github.com/davhodg/pycangui-a2l-gen/releases)
+![platform](https://img.shields.io/badge/platform-Windows%20%7C%20Linux%20%7C%20macOS-lightgrey)
+![license](https://img.shields.io/badge/license-Apache--2.0-green)
+
 An A2L generator for [pycangui](https://github.com/davhodg/pycangui): a plugin that creates an
 A2L file from the ECU's ELF, updates it after a rebuild, and checks it.
 
@@ -57,42 +62,9 @@ and macOS: it carries a2ltool for each.
 It needs pycangui with plugin API 3, which is in the release after 0.6.2; until then, pycangui
 from master.
 
-## Developing
+## Contributing
 
-```
-git clone --recurse-submodules https://github.com/davhodg/pycangui-a2l-gen
-python -m venv .venv
-.venv/Scripts/python -m pip install -r requirements-dev.txt
-.venv/Scripts/python build/build.py
-.venv/Scripts/python -m pytest -n auto
-```
-
-`build/build.py` builds a2ltool with cargo (Rust 1.85 or later, for its 2024 edition) and puts
-it, with its licence files, in `a2lgen/bin`, built to run on any computer of its kind: on
-Windows with the C runtime linked in; on Linux against musl, statically (`rustup target add
-x86_64-unknown-linux-musl` first); on macOS for Apple silicon and Intel joined into one program
-(`rustup target add aarch64-apple-darwin x86_64-apple-darwin` first). a2ltool's own test files
-are in Git LFS and are not needed.
-
-- `a2lgen/`: the plugin, as pycangui loads it: `a2ltool.py` runs a2ltool, with its arguments in
-  a response file so a long selection is not cut short by Windows' command line, and lists the
-  ELF's variables; `config.py` reads and writes the configuration; `pane.py` is the pane.
-- `external/a2ltool`: a2ltool, a submodule at a release tag, moved on purpose.
-- `tests/`: a2ltool run as the plugin runs it, and the plugin in a pycangui window, on
-  `tests/data/demo.elf` (built from `demo.c` by `gcc -g -O0`).
-
-## Releasing
-
-1. Set `VERSION` in `a2lgen/plugin.py`, commit and push.
-2. Push an annotated tag `v<VERSION>`. The CI builds and tests a2ltool on each system, packs
-   the three into `a2lgen-<VERSION>.zip` (`build/pack.py`), attests it and makes the release.
-3. Write `plugins.json` from the release's zip and commit it -- the zip is not the same from
-   one build to the next, so it is listed as released:
-
-   ```
-   gh release download v<VERSION> --pattern "*.zip" --dir dist
-   python build/pack.py --list dist/a2lgen-<VERSION>.zip
-   ```
+Setting up, the tests and making a release are in [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## Licence
 
