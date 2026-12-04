@@ -284,27 +284,42 @@ class A2lGenView(QWidget):
         self._keep()
         self.load_config()
 
+    def _pick(self, kind: str, caption: str, start: str, filter: str, save: bool) -> str:
+        """A file chosen, or "": through pycangui's dialogs where it has them
+        (plugin API 4), which remember each kind's folder; Qt's otherwise.
+
+        Saving never asks about replacing a file here: Create asks in its own
+        words, and Update and the configuration write over theirs on purpose.
+        """
+        if hasattr(self.app, "open_file"):
+            if save:
+                return self.app.save_file(
+                    caption, filter, start, kind, confirm_overwrite=False, parent=self
+                )
+            return self.app.open_file(caption, filter, start, kind, parent=self)
+        if save:
+            path, _ = QFileDialog.getSaveFileName(
+                self, caption, start, filter, options=QFileDialog.DontConfirmOverwrite
+            )
+        else:
+            path, _ = QFileDialog.getOpenFileName(self, caption, start, filter)
+        return path
+
     def _choose_elf(self) -> None:
-        path, _ = QFileDialog.getOpenFileName(self, "ELF file", self.elf.text(), ELF_FILTER)
+        path = self._pick("elf", "ELF file", self.elf.text(), ELF_FILTER, save=False)
         if path:
             self.elf.setText(path)
             self._elf_set()
 
     def _choose_a2l(self) -> None:
-        path, _ = QFileDialog.getSaveFileName(
-            self, "A2L file", self.a2l.text(), A2L_FILTER, options=QFileDialog.DontConfirmOverwrite
-        )
+        path = self._pick("a2l", "A2L file", self.a2l.text(), A2L_FILTER, save=True)
         if path:
             self.a2l.setText(path)
             self._a2l_set()
 
     def _choose_config(self) -> None:
-        path, _ = QFileDialog.getSaveFileName(
-            self,
-            "Configuration",
-            self.config_path.text(),
-            CONFIG_FILTER,
-            options=QFileDialog.DontConfirmOverwrite,
+        path = self._pick(
+            "config", "Configuration", self.config_path.text(), CONFIG_FILTER, save=True
         )
         if path:
             self.config_path.setText(path)
@@ -543,10 +558,13 @@ class A2lGenView(QWidget):
 
     def may_overwrite(self, path: Path) -> bool:
         """Asked before Create writes over an A2L that is already there."""
-        answer = QMessageBox.question(
-            self, "Replace the A2L?", f"{path.name} is already there. Replace it with a new one?"
+        title, text = (
+            "Replace the A2L?",
+            f"{path.name} is already there. Replace it with a new one?",
         )
-        return answer == QMessageBox.Yes
+        if hasattr(self.app, "ask"):  # pycangui's box, with the question in it on macOS too
+            return self.app.ask(title, text, self)
+        return QMessageBox.question(self, title, text) == QMessageBox.Yes
 
     def create(self) -> None:
         if (paths := self._paths(need_elf=True)) is None:

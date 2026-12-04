@@ -263,3 +263,36 @@ def test_the_files_are_kept_in_the_workspace(app, window, view, tmp_path):
     assert again.elf.text() == str(ELF) and again.config_path.text() == view.config_path.text()
     assert wait_for(app, lambda: not again.lister.running and again.variables)
     assert again.rows["meas_battery_mv"].text(AS) == "Measurement"
+
+
+def test_its_files_are_chosen_in_pycanguis_dialogs(app, view, tmp_path, monkeypatch):
+    """Where pycangui offers them (plugin API 4), which remember each kind of
+    file's folder; an A2L is never asked about twice."""
+    asked = []
+
+    def save_file(caption, filter, start, kind, confirm_overwrite=True, parent=None):
+        asked.append((kind, start, confirm_overwrite))
+        return str(tmp_path / "chosen.a2l")
+
+    def open_file(caption, filter, start, kind, parent=None):
+        asked.append((kind, start, None))
+        return str(tmp_path / "chosen.elf")
+
+    monkeypatch.setattr(view.app, "save_file", save_file)
+    monkeypatch.setattr(view.app, "open_file", open_file)
+    view.a2l.setText(str(tmp_path / "before.a2l"))
+    view._choose_a2l()
+    view._choose_elf()
+    assert asked[0] == ("a2l", str(tmp_path / "before.a2l"), False)
+    assert asked[1][0] == "elf"
+    assert view.a2l.text() == str(tmp_path / "chosen.a2l")
+    assert view.elf.text() == str(tmp_path / "chosen.elf")
+
+
+def test_replacing_an_a2l_is_asked_in_pycanguis_box(app, view, tmp_path, monkeypatch):
+    questions = []
+    monkeypatch.setattr(
+        view.app, "ask", lambda title, text, parent: questions.append(title) or True
+    )
+    assert view.may_overwrite(tmp_path / "out.a2l")
+    assert len(questions) == 1
