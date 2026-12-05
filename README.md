@@ -55,12 +55,17 @@ definitions, text outside the comments, and a block with a FORMULA or TABLE conv
 
 ## Installing
 
-In pycangui, *Manage plugins*, *Check for plugins*, or install the zip from the
-[releases](https://github.com/davhodg/pycangui-a2l-gen/releases). One zip serves Windows, Linux
-and macOS, on x86-64 and ARM64: it carries a2ltool for each.
+In pycangui's *Plugins* menu, from the plugin lists, or install the zip from the
+[releases](https://github.com/davhodg/pycangui-a2l-gen/releases). It needs pycangui 0.7.0 or
+later.
 
-It needs pycangui with plugin API 3, which is in the release after 0.6.2; until then, pycangui
-from master.
+| System |
+|---|
+| Windows 10 or 11, x86-64 |
+| Linux, x86-64, or ARM64 from version 0.3 |
+| macOS, Apple silicon or Intel |
+
+The zip carries a2ltool for each.
 
 ## Contributing
 
