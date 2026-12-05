@@ -14,8 +14,10 @@ from pathlib import Path
 import pytest
 from pycangui.core import plugin_package
 from pycangui.ui.main_window import MainWindow
+from pycangui.xcp.a2l import A2l
 from PySide6.QtCore import QSettings, Qt
 from PySide6.QtGui import QGuiApplication
+from PySide6.QtWidgets import QComboBox
 
 from a2lgen import a2ltool
 from a2lgen.config import Config, Item
@@ -331,3 +333,89 @@ def test_replacing_an_a2l_is_asked_in_pycanguis_box(app, view, tmp_path, monkeyp
     )
     assert view.may_overwrite(tmp_path / "out.a2l")
     assert len(questions) == 1
+
+
+# --- the memory segments --------------------------------------------------------------------
+def sections_offered(view) -> dict[str, object]:
+    """The From ELF menu's actions, by section name."""
+    view._fill_sections()
+    return {a.text().split("\t")[0]: a for a in view.sections_menu.actions() if a.isEnabled()}
+
+
+def shown(view) -> list[tuple]:
+    """The table, row by row: name, kind, memory, address, size, pages."""
+    table = view.segments
+    return [
+        (table.item(row, 0).text(), table.cellWidget(row, 1).currentText(),
+         table.cellWidget(row, 2).currentText(), *(table.item(row, c).text() for c in (3, 4, 5)))
+        for row in range(table.rowCount())
+    ]  # fmt: skip
+
+
+def test_segments_from_the_elf_go_into_a_base_beside_the_a2l_and_through_create(
+    app, view, tmp_path
+):
+    out = files(app, view, tmp_path)
+    offered = sections_offered(view)
+    assert ".text" in offered and ".data" in offered and ".debug_info" not in offered
+    offered[".text"].trigger()
+    offered[".data"].trigger()
+    base = out.with_name("demo_base.a2l")
+    assert view.base.text() == str(base) and base.is_file()
+    rows = shown(view)
+    assert [r[:3] for r in rows] == [("text", "CODE", "FLASH"), ("data", "VARIABLES", "RAM")]
+    # The data section made a calibration segment in flash, with two pages.
+    view.segments.cellWidget(1, 1).setCurrentText("DATA")
+    view.segments.cellWidget(1, 2).setCurrentText("FLASH")
+    view.segments.item(1, 5).setText("2")
+    assert shown(view)[1][1:3] == ("DATA", "FLASH") and shown(view)[1][5] == "2"
+    select(view, "meas_battery_mv")
+    view.choose("MEASURE")
+    assert "demo_base.a2l" in Path(view.config_path.text()).with_suffix(".args").read_text()
+    view.create()
+    assert finished(app, view, "create") == 0, view.output.toPlainText()
+    read = A2l.load(str(out))
+    assert [s.name for s in read.memory_segments] == ["text", "data"]
+    assert [(p.segment_name, p.number, p.writable) for p in read.pages["XCP"]] == [
+        ("data", 0, False),
+        ("data", 1, True),
+    ]
+
+
+def test_a_wrong_cell_is_put_back_and_the_base_is_left_as_it_was(app, view, tmp_path):
+    out = files(app, view, tmp_path)
+    view.add_segment()
+    view.add_segment()
+    base = out.with_name("demo_base.a2l")
+    before, rows = base.read_bytes(), shown(view)
+    for row, column, text in ((0, 4, "big"), (0, 4, "0"), (0, 5, "256"), (1, 0, rows[0][0]),
+                              (0, 0, "2nd"), (0, 3, "0xFFFFFFFF")):  # fmt: skip
+        view.segments.item(row, column).setText(text)
+        assert base.read_bytes() == before and shown(view) == rows, (row, column, text)
+    view.segments.item(0, 3).setText("4096")
+    view.segments.cellWidget(1, 2).setCurrentText("RAM")
+    assert shown(view)[0][3] == "0x1000", "taken as decimal, shown as hex"
+    assert shown(view)[1][2] == "RAM"
+    # The cells are set, not made again: no boxes left over the table.
+    assert len(view.segments.findChildren(QComboBox)) == 2 * len(rows)
+
+
+def test_segments_written_by_hand_and_the_rest_of_the_base_are_kept(app, view, tmp_path):
+    out = files(app, view, tmp_path)
+    base = out.with_name("base.a2l")
+    shutil.copy(BASE, base)
+    view.base.setText(str(base))
+    view._base_set()
+    assert shown(view) == [] and view.by_hand_segments.text(), "CAL, which has a checksum"
+    view.add_segment()
+    assert len(shown(view)) == 1
+    assert "/begin CHECKSUM XCP_ADD_11" in base.read_text(encoding="utf-8")
+    view.segments.selectRow(0)
+    view.remove_segments()
+    assert shown(view) == [] and base.read_bytes() == BASE.read_bytes()
+
+
+def test_without_an_a2l_or_a_base_no_segment_is_written(app, view, tmp_path):
+    view.add_segment()
+    assert shown(view) == [] and view.base.text() == ""
+    assert sections_offered(view) == {}

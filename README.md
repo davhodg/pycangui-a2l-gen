@@ -64,9 +64,21 @@ from nothing:
 a2ltool base.a2l --insert-a2ml --elffile <ELF> --from-source demo_a2l.h --update FULL --check --output <A2L>
 ```
 
-The variables are added to it, and the A2L the pane writes holds both. The base file is only
-read. `--insert-a2ml` puts in the A2ML, which says how the XCP block is read, where the base has
-none.
+The variables are added to it, and the A2L the pane writes holds both. Create only reads the
+base file. `--insert-a2ml` puts in the A2ML, which says how the XCP block is read, where the
+base has none.
+
+### Memory segments
+
+The *Memory* tab edits the base file's memory segments (`MEMORY_SEGMENT` in `MOD_PAR`): name,
+kind, memory, address, size and calibration pages. *From ELF* adds one over a section of the
+ELF, with its address and size; *Add* adds one to fill in. With pages, the segment gets XCP's
+`SEGMENT` and `PAGE` blocks. Page 0 is the reference page, which the master may not write; the
+others are working pages. Each change is written into the base file straight away. With no
+base file chosen, one is made beside the A2L, `demo.a2l` -> `demo_base.a2l`.
+
+Only the segments the pane writes are changed. A segment written any other way, with a
+checksum, say, is kept as it is and listed under the table, and so is the rest of the file.
 
 ## Installing
 

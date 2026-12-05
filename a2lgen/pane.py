@@ -13,8 +13,9 @@ command. Create runs that response file, as a build would, so the A2L can be
 made the same way with no pycangui: ``a2ltool @name_a2l.args`` in its folder.
 
 An optional base A2L holds what a2ltool cannot make -- the XCP block, memory
-segments and pages -- and Create starts from it rather than from nothing. It is
-read and never written.
+segments and pages -- and Create starts from it rather than from nothing. Create
+only reads it. The memory segments are edited on the Memory tab, which writes
+them into the base A2L and leaves the rest of it as it was (see memory.py).
 """
 
 from __future__ import annotations
@@ -35,10 +36,14 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QLineEdit,
+    QMenu,
     QMessageBox,
     QPlainTextEdit,
     QPushButton,
     QSplitter,
+    QTableWidget,
+    QTableWidgetItem,
+    QTabWidget,
     QTreeWidget,
     QTreeWidgetItem,
     QVBoxLayout,
@@ -46,6 +51,7 @@ from PySide6.QtWidgets import (
 )
 
 from . import config as cfg
+from . import memory as mem
 from .a2ltool import (
     UPDATE_TYPES,
     Run,
@@ -75,10 +81,21 @@ BY_HAND = "By hand"
 #: The group for variables in the configuration that the ELF does not have.
 MISSING = "Not in the ELF"
 
+#: The memory table's columns.
+SEGMENT_COLUMNS = ("Name", "Kind", "Memory", "Address", "Size", "Pages", "Description")
+S_NAME, S_KIND, S_MEMORY, S_ADDRESS, S_SIZE, S_PAGES, S_DESCRIPTION = range(len(SEGMENT_COLUMNS))
+#: The size a segment added by hand starts with.
+NEW_SIZE = 0x1000
+
 
 def default_config(a2l: Path) -> Path:
     """Where the configuration goes if nobody said: beside the A2L, ``x.a2l`` -> ``x_a2l.h``."""
     return a2l.with_name(f"{a2l.stem}_a2l.h")
+
+
+def default_base(a2l: Path) -> Path:
+    """Where the base A2L goes if nobody said: beside the A2L, ``x.a2l`` -> ``x_base.a2l``."""
+    return a2l.with_name(f"{a2l.stem}_base.a2l")
 
 
 def matcher(text: str):
@@ -113,6 +130,8 @@ class A2lGenView(QWidget):
         self._wanted: Path | None = None
         self._scratch: tempfile.TemporaryDirectory | None = None
         self._filling = False
+        #: The base A2L as read, with its segments; None where there is no file yet.
+        self.memory: mem.Base | None = None
 
         self.elf = QLineEdit()
         self.elf.setToolTip("The program built for the ECU, with its debug information (DWARF).")
@@ -123,7 +142,7 @@ class A2lGenView(QWidget):
         self.base.setToolTip(
             "An A2L to start from, holding what a2ltool cannot make: the XCP block,\n"
             "memory segments and pages. Create adds the variables to it and writes\n"
-            "the A2L above; this file is only read."
+            "the A2L above, and only reads this file. The Memory tab writes its segments."
         )
         self.config_path = QLineEdit()
         self.config_path.setToolTip(
@@ -170,6 +189,35 @@ class A2lGenView(QWidget):
             "Double-click a chosen variable's factor, offset, unit, limits or description\n"
             "to change it. Limits are physical: in the unit, after the conversion."
         )
+
+        self.segments = QTableWidget(0, len(SEGMENT_COLUMNS))
+        self.segments.setHorizontalHeaderLabels(SEGMENT_COLUMNS)
+        self.segments.setSelectionBehavior(QAbstractItemView.SelectRows)
+        self.segments.setAlternatingRowColors(True)
+        self.segments.verticalHeader().setVisible(False)
+        self.segments.horizontalHeader().setStretchLastSection(True)
+        for column, width in ((S_NAME, 120), (S_KIND, 170), (S_ADDRESS, 90), (S_SIZE, 90),
+                              (S_PAGES, 50)):  # fmt: skip
+            self.segments.horizontalHeader().resizeSection(column, width)
+        self.segments.itemChanged.connect(self._segment_edited)
+        self.segments.setToolTip(
+            "The ECU's memory segments, written into the base A2L as you change them.\n"
+            "Pages: calibration pages, 0 for none. Page 0 is the reference page, which\n"
+            "the master may not write; the others are working pages."
+        )
+        self.add_segment_button = QPushButton("Add")
+        self.add_segment_button.setToolTip("Add a segment, to be filled in.")
+        self.add_segment_button.clicked.connect(self.add_segment)
+        self.from_elf_button = QPushButton("From ELF")
+        self.from_elf_button.setToolTip("Add a segment over one of the ELF's sections.")
+        self.sections_menu = QMenu(self)
+        self.sections_menu.aboutToShow.connect(self._fill_sections)
+        self.from_elf_button.setMenu(self.sections_menu)
+        self.remove_segment_button = QPushButton("Remove")
+        self.remove_segment_button.setToolTip("Take the selected segments out of the base A2L.")
+        self.remove_segment_button.clicked.connect(self.remove_segments)
+        self.by_hand_segments = QLabel()
+        self.by_hand_segments.setWordWrap(True)
 
         self.update_kind = QComboBox()
         for kind in UPDATE_TYPES:
@@ -252,8 +300,23 @@ class A2lGenView(QWidget):
         below.addWidget(self.status)
         below.addWidget(self.output, 1)
 
+        memory = QWidget()
+        rows = QVBoxLayout(memory)
+        rows.setContentsMargins(0, 0, 0, 0)
+        segment_buttons = QHBoxLayout()
+        for button in (self.add_segment_button, self.from_elf_button, self.remove_segment_button):
+            segment_buttons.addWidget(button)
+        segment_buttons.addStretch(1)
+        rows.addLayout(segment_buttons)
+        rows.addWidget(self.segments, 1)
+        rows.addWidget(self.by_hand_segments)
+
+        self.tabs = QTabWidget()
+        self.tabs.addTab(variables, "Variables")
+        self.tabs.addTab(memory, "Memory")
+
         split = QSplitter(Qt.Vertical)
-        split.addWidget(variables)
+        split.addWidget(self.tabs)
         split.addWidget(results)
         split.setStretchFactor(0, 3)
         split.setStretchFactor(1, 1)
@@ -265,7 +328,7 @@ class A2lGenView(QWidget):
         self._restore()
         self.elf.editingFinished.connect(self._elf_set)
         self.a2l.editingFinished.connect(self._a2l_set)
-        self.base.editingFinished.connect(self._keep)
+        self.base.editingFinished.connect(self._base_set)
         self.config_path.editingFinished.connect(self._config_set)
         self._enable()
 
@@ -277,6 +340,7 @@ class A2lGenView(QWidget):
         self.base.setText(settings.get("base", ""))
         self.config_path.setText(settings.get("config", ""))
         self.load_config()
+        self.load_base()
         self.list_variables()
 
     def _keep(self) -> None:
@@ -300,6 +364,10 @@ class A2lGenView(QWidget):
             self.config_path.setText(str(default_config(a2l)))
             self.load_config()
         self._keep()
+
+    def _base_set(self) -> None:
+        self._keep()
+        self.load_base()
 
     def _config_set(self) -> None:
         self._keep()
@@ -342,7 +410,7 @@ class A2lGenView(QWidget):
         path = self._pick("a2l", "Base A2L", self.base.text(), A2L_FILTER, save=False)
         if path:
             self.base.setText(path)
-            self._keep()
+            self._base_set()
 
     def _choose_config(self) -> None:
         path = self._pick(
@@ -426,6 +494,188 @@ class A2lGenView(QWidget):
                 out.append(name)
             stack += [row.child(i) for i in range(row.childCount()) if not row.child(i).isHidden()]
         return out
+
+    # --- the memory segments -------------------------------------------------------------
+    def load_base(self) -> None:
+        path = self._path(self.base)
+        self.memory = None
+        if path is not None and path.is_file():
+            try:
+                self.memory = mem.Base.read(path)
+            except (OSError, UnicodeDecodeError) as error:
+                self.status.setText(f"The base A2L could not be read: {error}")
+        self.fill_segments()
+
+    def fill_segments(self) -> None:
+        """The table made to show the segments. Its cells are kept and set, not
+        made again: this runs from their own signals."""
+        self._filling, was = True, self._filling
+        segments = self.memory.segments if self.memory else []
+        self.segments.setRowCount(len(segments))
+        for row, segment in enumerate(segments):
+            cells = {
+                S_NAME: segment.name,
+                S_ADDRESS: f"0x{segment.address:X}",
+                S_SIZE: f"0x{segment.size:X}",
+                S_PAGES: str(segment.pages),
+                S_DESCRIPTION: segment.description,
+            }
+            for column, text in cells.items():
+                if (item := self.segments.item(row, column)) is None:
+                    self.segments.setItem(row, column, QTableWidgetItem(text))
+                else:
+                    item.setText(text)
+            for column, choices, chosen in (
+                (S_KIND, mem.KINDS, segment.kind),
+                (S_MEMORY, mem.MEMORIES, segment.memory),
+            ):
+                box = self.segments.cellWidget(row, column)
+                if box is None:
+                    box = QComboBox()
+                    box.addItems(choices)
+                    box.currentTextChanged.connect(lambda _t, box=box: self._segment_chosen(box))
+                    self.segments.setCellWidget(row, column, box)
+                box.setCurrentText(chosen)
+        by_hand = self.memory.by_hand if self.memory else []
+        self.by_hand_segments.setText(
+            "Written by hand, and kept as they are: " + ", ".join(by_hand) if by_hand else ""
+        )
+        self._filling = was
+
+    def _base_to_change(self) -> tuple[mem.Base, Path] | None:
+        """The base A2L the segments go into, and where: a new one beside the A2L
+        if none was chosen."""
+        path = self._path(self.base)
+        if path is None:
+            a2l = self._path(self.a2l)
+            if a2l is None:
+                self.status.setText("Choose the A2L file, or the base A2L, first.")
+                return None
+            path = default_base(a2l)
+            self.base.setText(str(path))
+            self._keep()
+            if path.is_file():
+                self.load_base()
+        if self.memory is None:
+            if path.is_file():
+                self.status.setText(f"The base A2L, {path.name}, could not be read.")
+                return None
+            a2l = self._path(self.a2l)
+            self.memory = mem.Base.empty((a2l or path).stem)
+        if not self.memory.readable:
+            self.status.setText(f"{path.name} has no PROJECT and MODULE to put segments in.")
+            return None
+        return self.memory, path
+
+    def write_segments(self, segments: list[mem.Segment]) -> bool:
+        """The segments checked and written into the base A2L; the table shows
+        what is there afterwards."""
+        if (found := self._base_to_change()) is None:
+            self.fill_segments()
+            return False
+        base, path = found
+        names = [s.name for s in segments] + base.by_hand
+        for segment in segments:
+            if problem := segment.problem():
+                self.status.setText(f"{segment.name}: {problem}.")
+                self.fill_segments()
+                return False
+            if names.count(segment.name) > 1:
+                self.status.setText(f"There is more than one segment named {segment.name}.")
+                self.fill_segments()
+                return False
+        base.segments = segments
+        try:
+            base.write(path)
+            self.memory = mem.Base.read(path)
+        except (OSError, UnicodeDecodeError) as error:
+            self.status.setText(f"The base A2L could not be written: {error}")
+            self.load_base()
+            return False
+        self.status.setText("")
+        self.fill_segments()
+        if self._path(self.config_path) is not None:
+            self.save()  # the command, which now starts from the base
+        return True
+
+    def _taken(self) -> set[str]:
+        if self.memory is None:
+            return set()
+        return {s.name for s in self.memory.segments} | set(self.memory.by_hand)
+
+    def add_segment(self) -> None:
+        name = mem.segment_name("segment", self._taken())
+        current = self.memory.segments if self.memory else []
+        self.write_segments([*current, mem.Segment(name, size=NEW_SIZE)])
+
+    def add_section(self, section: mem.Section) -> None:
+        """A segment over one of the ELF's sections, named after it."""
+        name = mem.segment_name(section.name, self._taken())
+        segment = mem.Segment(name, section.kind, section.memory, section.address, section.size,
+                              description=section.name)  # fmt: skip
+        current = self.memory.segments if self.memory else []
+        self.write_segments([*current, segment])
+
+    def remove_segments(self) -> None:
+        rows = {index.row() for index in self.segments.selectionModel().selectedRows()}
+        if not rows or self.memory is None:
+            self.status.setText("Select the segments first.")
+            return
+        kept = [s for row, s in enumerate(self.memory.segments) if row not in rows]
+        self.write_segments(kept)
+
+    def _fill_sections(self) -> None:
+        self.sections_menu.clear()
+        elf = self._path(self.elf)
+        try:
+            found = mem.sections(elf) if elf is not None and elf.is_file() else []
+        except OSError:
+            found = []
+        if not found:
+            self.sections_menu.addAction("No ELF with sections chosen").setEnabled(False)
+        for section in found:
+            text = f"{section.name}\t0x{section.address:X}, 0x{section.size:X} bytes"
+            action = self.sections_menu.addAction(text)
+            action.triggered.connect(lambda _checked=False, s=section: self.add_section(s))
+
+    def _segment_at(self, row: int) -> mem.Segment | str:
+        """The segment a row of the table now says, or why it is not one."""
+
+        def text(column: int) -> str:
+            item = self.segments.item(row, column)
+            return item.text().strip() if item else ""
+
+        address, size, pages = (mem.number(text(c)) for c in (S_ADDRESS, S_SIZE, S_PAGES))
+        if address is None or size is None or pages is None:
+            return "the address, size and pages are numbers, 0x before hex"
+        kind = self.segments.cellWidget(row, S_KIND).currentText()
+        memory = self.segments.cellWidget(row, S_MEMORY).currentText()
+        return mem.Segment(text(S_NAME), kind, memory, address, size, pages, text(S_DESCRIPTION))
+
+    def _row_changed(self, row: int) -> None:
+        if self.memory is None or not 0 <= row < len(self.memory.segments):
+            return
+        segment = self._segment_at(row)
+        if isinstance(segment, str):
+            self.status.setText(f"{self.memory.segments[row].name}: {segment}.")
+            self.fill_segments()
+            return
+        segments = list(self.memory.segments)
+        segments[row] = segment
+        self.write_segments(segments)
+
+    def _segment_edited(self, item: QTableWidgetItem) -> None:
+        if not self._filling:
+            self._row_changed(item.row())
+
+    def _segment_chosen(self, box: QComboBox) -> None:
+        if self._filling:
+            return
+        for row in range(self.segments.rowCount()):
+            boxes = (self.segments.cellWidget(row, S_KIND), self.segments.cellWidget(row, S_MEMORY))
+            if box in boxes:
+                self._row_changed(row)
+                return
 
     # --- the tree ------------------------------------------------------------------------
     def fill(self) -> None:
@@ -592,7 +842,7 @@ class A2lGenView(QWidget):
         if not base.is_file():
             return f"The base A2L, {base.name}, is not there."
         if base.resolve() == a2l.resolve():
-            return "The base A2L is only read: choose another file for the A2L that Create writes."
+            return "Create only reads the base A2L: choose another file for the A2L it writes."
         return None
 
     def may_overwrite(self, path: Path) -> bool:
