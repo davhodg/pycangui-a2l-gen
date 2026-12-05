@@ -289,14 +289,22 @@ def header(config: Path) -> str:
     )
 
 
-def command(config: Path, elf: Path, a2l: Path) -> list[str]:
+def command(config: Path, elf: Path, a2l: Path, base: Path | None = None) -> list[str]:
     """a2ltool's arguments to make the A2L from the configuration, with paths as
     seen from the configuration's folder, where it is run: so the folder can be
     moved, or checked out elsewhere, and a build runs ``a2ltool @x_a2l.args``
-    in it as the pane does."""
+    in it as the pane does.
+
+    With a base A2L, a2ltool starts from it rather than from nothing: it holds
+    what a2ltool cannot make -- the XCP block, memory segments and pages -- and
+    the variables are added to it. Only the A2L made is written. The A2ML,
+    which says how IF_DATA blocks such as XCP's are read, is put in if the base
+    has none (a2ltool leaves one that is there alone).
+    """
     folder = config.parent
+    start = ["--create"] if base is None else [_relative(base, folder), "--insert-a2ml"]
     return [
-        "--create",
+        *start,
         "--elffile",
         _relative(elf, folder),
         "--from-source",

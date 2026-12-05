@@ -202,6 +202,38 @@ def test_create_asks_before_replacing_an_a2l(app, view, tmp_path, monkeypatch):
     assert finished(app, view, "create") == 0 and "meas_battery_mv" in measured(out)
 
 
+BASE = Path(__file__).parent / "data" / "base.a2l"
+
+
+def test_create_starts_from_the_base_a2l_and_only_reads_it(app, view, tmp_path):
+    out = files(app, view, tmp_path)
+    base = out.with_name("base.a2l")
+    shutil.copy(BASE, base)
+    view.base.setText(str(base))
+    view._keep()
+    select(view, "meas_battery_mv")
+    view.choose("MEASURE")
+    view.create()
+    assert finished(app, view, "create") == 0, view.output.toPlainText()
+    text = out.read_text(encoding="utf-8")
+    assert "/begin MEMORY_SEGMENT CAL" in text and "/begin XCP_ON_CAN" in text
+    assert measured(out) == {"meas_battery_mv"}
+    assert base.read_bytes() == BASE.read_bytes()
+
+
+def test_a_base_a2l_that_is_not_there_or_is_the_a2l_itself_stops_create(app, view, tmp_path):
+    out = files(app, view, tmp_path)
+    select(view, "meas_battery_mv")
+    view.choose("MEASURE")
+    for base in (tmp_path / "missing.a2l", out):
+        if base == out:
+            shutil.copy(BASE, out)
+        view.base.setText(str(base))
+        view.create()
+        assert not view.run.running and view.last is None
+    assert out.read_bytes() == BASE.read_bytes(), "the base, chosen as the A2L, is left alone"
+
+
 def test_nothing_runs_without_an_elf_or_a_choice_of_variables(app, view, tmp_path):
     files(app, view, tmp_path)
     view.create()
@@ -253,6 +285,8 @@ def test_a_failed_check_is_told_with_its_exit_code(app, view, tmp_path):
 
 def test_the_files_are_kept_in_the_workspace(app, window, view, tmp_path):
     files(app, view, tmp_path)
+    view.base.setText(str(BASE))
+    view._keep()
     select(view, "meas_battery_mv")
     view.choose("MEASURE")
     window.plugins.unload("a2lgen")
@@ -261,6 +295,7 @@ def test_the_files_are_kept_in_the_workspace(app, window, view, tmp_path):
     window.panes.show(PANE)
     again = window.panes.view(PANE)
     assert again.elf.text() == str(ELF) and again.config_path.text() == view.config_path.text()
+    assert again.base.text() == str(BASE)
     assert wait_for(app, lambda: not again.lister.running and again.variables)
     assert again.rows["meas_battery_mv"].text(AS) == "Measurement"
 

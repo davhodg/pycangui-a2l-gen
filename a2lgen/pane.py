@@ -11,6 +11,10 @@ What is chosen is kept in the configuration, a file of a2ltool's own source
 comments (see config.py), with a response file beside it holding the whole
 command. Create runs that response file, as a build would, so the A2L can be
 made the same way with no pycangui: ``a2ltool @name_a2l.args`` in its folder.
+
+An optional base A2L holds what a2ltool cannot make -- the XCP block, memory
+segments and pages -- and Create starts from it rather than from nothing. It is
+read and never written.
 """
 
 from __future__ import annotations
@@ -57,7 +61,7 @@ ELF_FILTER = "ELF files (*.elf *.out *.axf *.abs *.exe);;All files (*)"
 A2L_FILTER = "A2L files (*.a2l);;All files (*)"
 CONFIG_FILTER = "a2ltool source comments (*.h *.c *.txt);;All files (*)"
 #: What each field is kept under in the plugin's settings.
-KEPT = ("elf", "a2l", "config")
+KEPT = ("elf", "a2l", "config", "base")
 
 #: The tree's columns.
 COLUMNS = ("Name", "As", "Type", "Factor", "Offset", "Unit", "Minimum", "Maximum", "Description")
@@ -114,6 +118,13 @@ class A2lGenView(QWidget):
         self.elf.setToolTip("The program built for the ECU, with its debug information (DWARF).")
         self.a2l = QLineEdit()
         self.a2l.setToolTip("The A2L file: written by Create, updated by Update, read by Check.")
+        self.base = QLineEdit()
+        self.base.setPlaceholderText("optional")
+        self.base.setToolTip(
+            "An A2L to start from, holding what a2ltool cannot make: the XCP block,\n"
+            "memory segments and pages. Create adds the variables to it and writes\n"
+            "the A2L above; this file is only read."
+        )
         self.config_path = QLineEdit()
         self.config_path.setToolTip(
             "Which variables go into the A2L and how, kept as a2ltool's source comments,\n"
@@ -121,7 +132,8 @@ class A2lGenView(QWidget):
             "a2ltool @<name>.args, run in this file's folder."
         )
         browse = []
-        for chooser in (self._choose_elf, self._choose_a2l, self._choose_config):
+        choosers = (self._choose_elf, self._choose_a2l, self._choose_base, self._choose_config)
+        for chooser in choosers:
             button = QPushButton("Browse...")
             button.clicked.connect(chooser)
             browse.append(button)
@@ -197,7 +209,12 @@ class A2lGenView(QWidget):
 
         files = QGridLayout()
         for row, (label, box) in enumerate(
-            (("ELF", self.elf), ("A2L", self.a2l), ("Configuration", self.config_path))
+            (
+                ("ELF", self.elf),
+                ("A2L", self.a2l),
+                ("Base A2L", self.base),
+                ("Configuration", self.config_path),
+            )
         ):
             files.addWidget(QLabel(label), row, 0)
             files.addWidget(box, row, 1)
@@ -248,6 +265,7 @@ class A2lGenView(QWidget):
         self._restore()
         self.elf.editingFinished.connect(self._elf_set)
         self.a2l.editingFinished.connect(self._a2l_set)
+        self.base.editingFinished.connect(self._keep)
         self.config_path.editingFinished.connect(self._config_set)
         self._enable()
 
@@ -256,6 +274,7 @@ class A2lGenView(QWidget):
         settings = self.app.settings
         self.elf.setText(settings.get("elf", ""))
         self.a2l.setText(settings.get("a2l", ""))
+        self.base.setText(settings.get("base", ""))
         self.config_path.setText(settings.get("config", ""))
         self.load_config()
         self.list_variables()
@@ -264,6 +283,7 @@ class A2lGenView(QWidget):
         settings = self.app.settings
         settings.set("elf", self.elf.text().strip())
         settings.set("a2l", self.a2l.text().strip())
+        settings.set("base", self.base.text().strip())
         settings.set("config", self.config_path.text().strip())
 
     def _path(self, box: QLineEdit) -> Path | None:
@@ -318,6 +338,12 @@ class A2lGenView(QWidget):
             self.a2l.setText(path)
             self._a2l_set()
 
+    def _choose_base(self) -> None:
+        path = self._pick("a2l", "Base A2L", self.base.text(), A2L_FILTER, save=False)
+        if path:
+            self.base.setText(path)
+            self._keep()
+
     def _choose_config(self) -> None:
         path = self._pick(
             "config", "Configuration", self.config_path.text(), CONFIG_FILTER, save=True
@@ -351,7 +377,8 @@ class A2lGenView(QWidget):
             self.config.write(path)
             elf, a2l = self._path(self.elf), self._path(self.a2l)
             if elf is not None and a2l is not None:
-                write_response(cfg.command(path, elf, a2l), cfg.args_path(path))
+                command = cfg.command(path, elf, a2l, self._path(self.base))
+                write_response(command, cfg.args_path(path))
         except OSError as error:
             self.status.setText(f"The configuration could not be written: {error}")
             return False
@@ -557,6 +584,17 @@ class A2lGenView(QWidget):
             return None
         return elf, a2l
 
+    def base_problem(self, a2l: Path) -> str | None:
+        """Why the base A2L cannot be started from, or None: none chosen is fine."""
+        base = self._path(self.base)
+        if base is None:
+            return None
+        if not base.is_file():
+            return f"The base A2L, {base.name}, is not there."
+        if base.resolve() == a2l.resolve():
+            return "The base A2L is only read: choose another file for the A2L that Create writes."
+        return None
+
     def may_overwrite(self, path: Path) -> bool:
         """Asked before Create writes over an A2L that is already there."""
         title, text = (
@@ -573,6 +611,9 @@ class A2lGenView(QWidget):
         _elf, a2l = paths
         if not self.config.items and not self.config.by_hand:
             self.status.setText("Choose the variables to put in the A2L first.")
+            return
+        if (problem := self.base_problem(a2l)) is not None:
+            self.status.setText(problem)
             return
         if not self.save():
             return

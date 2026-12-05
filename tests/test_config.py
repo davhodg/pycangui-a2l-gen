@@ -143,6 +143,44 @@ def test_a2ltool_alone_makes_the_a2l_from_the_files_the_pane_keeps(tmp_path):
     assert "/begin MEASUREMENT meas_position" in text, "and the block written by hand"
 
 
+BASE = Path(__file__).parent / "data" / "base.a2l"
+
+
+def test_with_a_base_a2l_a2ltool_starts_from_it(tmp_path):
+    config = tmp_path / "ecu" / "demo_a2l.h"
+    args = command(config, tmp_path / "demo.elf", tmp_path / "ecu" / "demo.a2l",
+                   tmp_path / "ecu" / "base.a2l")  # fmt: skip
+    assert args[0] == "base.a2l", "the input, as seen from the configuration's folder"
+    assert "--create" not in args and "--insert-a2ml" in args
+    assert "--create" in command(config, tmp_path / "demo.elf", tmp_path / "demo.a2l")
+
+
+def test_a2ltool_alone_keeps_what_the_base_a2l_holds(tmp_path):
+    """The XCP block, a memory segment and its pages, which a2ltool cannot make,
+    come through from the base; the variables are added; the base is only read."""
+    folder = tmp_path / "ecu"
+    folder.mkdir()
+    base = folder / "base.a2l"
+    base.write_bytes(BASE.read_bytes())
+    path = folder / "demo_a2l.h"
+    config = Config(header(path))
+    config.set(Item("meas_battery_mv", "MEASURE", "UWORD"))
+    config.write(path)
+    a2l = folder / "demo.a2l"
+    response = a2ltool.write_response(command(path, ELF, a2l, base), args_path(path))
+    program = a2ltool.program(ROOT / "a2lgen")
+    done = subprocess.run([str(program), f"@{response.name}"], cwd=folder, capture_output=True,
+                          text=True, check=False, timeout=60)  # fmt: skip
+    assert done.returncode == 0, done.stdout + done.stderr
+    text = a2l.read_text(encoding="utf-8")
+    assert re.search(r"/begin XCP_ON_CAN .*CAN_ID_MASTER 0x7E0", text)
+    assert re.search(r"/begin MEMORY_SEGMENT CAL\b", text)
+    assert re.search(r"/begin PAGE 1\b", text)
+    assert "/begin A2ML" in text, "put in, so the XCP block can be read"
+    assert "/begin MEASUREMENT meas_battery_mv" in text
+    assert base.read_bytes() == BASE.read_bytes(), "the base is not written"
+
+
 def test_a_types_limits_are_its_range_through_the_conversion():
     assert type_limits(Item("a", data_type="UWORD")) == ("0", "65535")
     assert type_limits(Item("a", data_type="UWORD", factor="0.001")) == ("0", "65.535")

@@ -53,6 +53,21 @@ The file can be edited by hand too. The pane edits only the blocks it writes, on
 with the lines above. Anything else is left as it is and shown as written by hand: other
 definitions, text outside the comments, and a block with a FORMULA or TABLE conversion.
 
+## A base A2L
+
+a2ltool makes the variables, and nothing about the ECU itself: no XCP block (its identifiers,
+DAQ, calibration pages) and no memory segments. Write those once in an A2L of your own, kept
+with the ECU's source, and choose it as the *Base A2L*. *Create* then starts from it rather than
+from nothing:
+
+```
+a2ltool base.a2l --insert-a2ml --elffile <ELF> --from-source demo_a2l.h --update FULL --check --output <A2L>
+```
+
+The variables are added to it, and the A2L the pane writes holds both. The base file is only
+read. `--insert-a2ml` puts in the A2ML, which says how the XCP block is read, where the base has
+none.
+
 ## Installing
 
 In pycangui's *Plugins* menu, from the plugin lists, or install the zip from the
