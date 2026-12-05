@@ -26,6 +26,20 @@ Anything else in the file -- text outside comments, other definitions, a
 symbol block with more in it than the pane edits -- is left as it was, and a
 symbol defined there is shown as written by hand. Lines the pane does not edit
 inside its own blocks (GROUP, EVENT, ...) are kept, after the ones it does.
+
+Variables can also be taken by the section they are in, or by an address range:
+a2ltool's ``--measurement-section`` and ``--characteristic-range`` and the like.
+Those rules are kept in a comment of the pane's own, which a2ltool passes over,
+and go into the response file as options::
+
+    /* a2lgen rules: variables a2ltool takes by section or address range, from the .args file
+    MEASUREMENT_SECTION .bss
+    CHARACTERISTIC_RANGE 0x4000 0x4030
+    */
+
+A range takes the variables that start in it, up to but not including its end.
+A variable in the configuration keeps what it says there; a rule that takes it
+as the other kind makes a second one, which the pane warns of.
 """
 
 from __future__ import annotations
@@ -52,6 +66,87 @@ _COMMENT = re.compile(r"/\*.*?\*/", re.DOTALL)
 _RANGE = re.compile(r"\[\s*(\S+?)\s*\.\.\.\s*(\S+?)\s*\]")
 _LINEAR = re.compile(r'LINEAR\s+(\S+)\s+(\S+)\s+"([^"]*)"\s*$')
 _UNIT = re.compile(r'"([^"]*)"\s*$')
+
+
+#: How the pane's comment of rules starts.
+RULES_MARK = "a2lgen rules:"
+RULES_TITLE = (
+    f"{RULES_MARK} variables a2ltool takes by section or address range, from the .args file"
+)
+#: Each kind as a rule's line and a2ltool's options have it.
+RULE_WORDS = {"MEASURE": "MEASUREMENT", "PARAMETER": "CHARACTERISTIC"}
+_RULE = re.compile(r"(MEASUREMENT|CHARACTERISTIC)_(SECTION\s+(\S+)|RANGE\s+(\S+)\s+(\S+))")
+
+
+@dataclass(frozen=True)
+class Rule:
+    """Variables taken by a2ltool as one kind: those in a section, or, with no
+    section, those that start from start up to but not including end."""
+
+    kind: str
+    section: str = ""
+    start: int = 0
+    end: int = 0
+
+    def problem(self) -> str:
+        if self.kind not in KINDS:
+            return "a measurement or a characteristic"
+        if self.section:
+            return "" if re.fullmatch(r"\S+", self.section) else "a section's name has no spaces"
+        if not 0 <= self.start < self.end <= 1 << 64:
+            return "a range ends after it starts"
+        return ""
+
+    def line(self) -> str:
+        word = RULE_WORDS[self.kind]
+        if self.section:
+            return f"{word}_SECTION {self.section}"
+        return f"{word}_RANGE 0x{self.start:X} 0x{self.end:X}"
+
+    def args(self) -> list[str]:
+        option = f"--{RULE_WORDS[self.kind].lower()}"
+        if self.section:
+            return [f"{option}-section", self.section]
+        return [f"{option}-range", f"0x{self.start:X}", f"0x{self.end:X}"]
+
+    def picks(self, address: int, sections: dict[str, tuple[int, int]]) -> bool:
+        """Whether a variable starting at address is taken, given the ELF's
+        sections' bounds by name."""
+        start, end = sections.get(self.section, (0, 0)) if self.section else (self.start, self.end)
+        return start <= address < end
+
+
+def _rules(comment: str) -> list[Rule] | None:
+    """The rules in the pane's comment of them; None if it is not one, or has a
+    line the pane did not write."""
+    body = comment[2:-2]
+    if not body.strip().startswith(RULES_MARK):
+        return None
+    out = []
+    for line in body.strip().splitlines()[1:]:
+        line = line.strip()
+        if not line:
+            continue
+        found = _RULE.fullmatch(line)
+        if found is None:
+            return None
+        word, _, section, start, end = found.groups()
+        kind = "MEASURE" if word == "MEASUREMENT" else "PARAMETER"
+        if section:
+            rule = Rule(kind, section)
+        else:
+            try:
+                rule = Rule(kind, start=int(start, 0), end=int(end, 0))
+            except ValueError:
+                return None
+        if rule.problem():
+            return None
+        out.append(rule)
+    return out
+
+
+class _Rules:
+    """Where the pane's comment of rules is in the file."""
 
 
 def number(text: str) -> bool:
@@ -202,14 +297,30 @@ class Config:
     """A configuration file's contents: the pane's items, and the rest as it was."""
 
     def __init__(self, text: str = "") -> None:
-        #: The file in order: text as it was, or the name of one of the pane's items.
-        self._parts: list[str | Item] = []
+        #: The file in order: text as it was, one of the pane's items, or where its rules go.
+        self._parts: list[str | Item | _Rules] = []
         self.items: dict[str, Item] = {}
         #: Symbols defined in a way the pane leaves alone.
         self.by_hand: set[str] = set()
+        #: Variables taken by section or address range.
+        self.rules: list[Rule] = []
+        #: Whether the comment of rules has been written in a way the pane leaves alone.
+        self.rules_by_hand = False
+        self._where_rules: _Rules | None = None
         written: dict[str, str] = {}
         at = 0
         for match in _COMMENT.finditer(text):
+            if match.start() < at:
+                continue  # the new line taken with the rules: no comment starts there
+            if (rules := _rules(match.group())) is not None and self._where_rules is None:
+                self._where_rules = _Rules()
+                self._parts += [text[at : match.start()], self._where_rules]
+                self.rules = rules
+                at = match.end() + (text[match.end() : match.end() + 1] == "\n")
+                continue
+            if match.group()[2:].strip().startswith(RULES_MARK):
+                self.rules_by_hand = True  # a second, or one the pane did not write
+                continue
             lines = _definitions(match.group())
             item = _item(lines)
             if item is None or item.name in self.items:
@@ -254,8 +365,29 @@ class Config:
             # The new line after the block goes with it.
             self._parts[at] = self._parts[at].removeprefix("\n")
 
+    def set_rules(self, rules: list[Rule]) -> None:
+        if self.rules_by_hand:
+            raise ValueError("the rules are written by hand in the file")
+        if self._where_rules is None:
+            last = self._parts[-1] if self._parts else ""
+            if isinstance(last, str) and last and not last.endswith("\n"):
+                self._parts.append("\n")
+            self._where_rules = _Rules()
+            self._parts.append(self._where_rules)
+        self.rules = list(rules)
+
+    def _rules_text(self) -> str:
+        if not self.rules:
+            return ""
+        return "\n".join([f"/* {RULES_TITLE}", *(rule.line() for rule in self.rules), "*/"]) + "\n"
+
     def text(self) -> str:
-        return "".join(part if isinstance(part, str) else part.text() for part in self._parts)
+        return "".join(
+            part if isinstance(part, str)
+            else self._rules_text() if isinstance(part, _Rules)
+            else part.text()
+            for part in self._parts
+        )  # fmt: skip
 
     def write(self, path: Path) -> None:
         path.write_text(self.text(), encoding="utf-8", newline="\n")
@@ -289,7 +421,9 @@ def header(config: Path) -> str:
     )
 
 
-def command(config: Path, elf: Path, a2l: Path, base: Path | None = None) -> list[str]:
+def command(
+    config: Path, elf: Path, a2l: Path, base: Path | None = None, rules: list[Rule] | None = None
+) -> list[str]:
     """a2ltool's arguments to make the A2L from the configuration, with paths as
     seen from the configuration's folder, where it is run: so the folder can be
     moved, or checked out elsewhere, and a build runs ``a2ltool @x_a2l.args``
@@ -300,6 +434,8 @@ def command(config: Path, elf: Path, a2l: Path, base: Path | None = None) -> lis
     the variables are added to it. Only the A2L made is written. The A2ML,
     which says how IF_DATA blocks such as XCP's are read, is put in if the base
     has none (a2ltool leaves one that is there alone).
+
+    The rules, variables by section or address range, follow the configuration.
     """
     folder = config.parent
     start = ["--create"] if base is None else [_relative(base, folder), "--insert-a2ml"]
@@ -309,6 +445,7 @@ def command(config: Path, elf: Path, a2l: Path, base: Path | None = None) -> lis
         _relative(elf, folder),
         "--from-source",
         _relative(config, folder),
+        *(arg for rule in rules or () for arg in rule.args()),
         "--update",
         "FULL",
         "--check",

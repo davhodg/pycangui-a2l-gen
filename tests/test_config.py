@@ -8,7 +8,7 @@ import subprocess
 from pathlib import Path
 
 from a2lgen import a2ltool
-from a2lgen.config import Config, Item, args_path, command, header, type_limits
+from a2lgen.config import Config, Item, Rule, args_path, command, header, type_limits
 
 ROOT = Path(__file__).resolve().parents[1]
 ELF = Path(__file__).parent / "data" / "demo.elf"
@@ -185,3 +185,76 @@ def test_a_types_limits_are_its_range_through_the_conversion():
     assert type_limits(Item("a", data_type="UWORD")) == ("0", "65535")
     assert type_limits(Item("a", data_type="UWORD", factor="0.001")) == ("0", "65.535")
     assert type_limits(Item("a", data_type="SBYTE", factor="-1", offset="1")) == ("-126", "129")
+
+
+def test_rules_are_kept_in_a_comment_of_their_own_and_read_back():
+    rules = [Rule("MEASURE", ".bss"), Rule("PARAMETER", start=0x4000, end=0x4030)]
+    config = Config(BY_HAND)
+    config.set_rules(rules)
+    text = config.text()
+    assert text.startswith(BY_HAND)
+    assert "MEASUREMENT_SECTION .bss" in text and "CHARACTERISTIC_RANGE 0x4000 0x4030" in text
+    again = Config(text)
+    assert again.rules == rules and not again.rules_by_hand
+    assert again.text() == text
+    assert again.by_hand == {"meas_position"} and again.items == {}
+    again.set_rules([])
+    assert again.text() == BY_HAND, "no rules, no comment"
+
+
+def test_a_comment_of_rules_the_pane_did_not_write_is_left_alone():
+    text = BY_HAND + "/* a2lgen rules: by hand\nMEASUREMENT_SECTION .bss\nsomething else\n*/\n"
+    config = Config(text)
+    assert config.rules == [] and config.rules_by_hand
+    assert config.text() == text
+
+
+def test_a_rules_problems_are_found_before_it_is_written():
+    assert Rule("MEASURE", ".data").problem() == ""
+    assert Rule("PARAMETER", start=0, end=1).problem() == ""
+    for bad in (Rule("THING", ".data"), Rule("MEASURE", ". data"), Rule("MEASURE"),
+                Rule("MEASURE", start=8, end=8)):  # fmt: skip
+        assert bad.problem(), bad
+
+
+def test_a_rule_picks_what_a2ltool_does():
+    """From a range's start up to its end, not including it, as a2ltool does."""
+    sections = {".data": (0x4000, 0x4030)}
+    rule = Rule("PARAMETER", start=0x4010, end=0x4014)
+    assert rule.picks(0x4010, {}) and not rule.picks(0x4014, {})
+    assert Rule("MEASURE", ".data").picks(0x402F, sections)
+    assert not Rule("MEASURE", ".data").picks(0x4030, sections)
+    assert not Rule("MEASURE", ".nosuch").picks(0, sections)
+
+
+def test_the_rules_go_into_the_command_after_the_configuration(tmp_path):
+    config = tmp_path / "demo_a2l.h"
+    rules = [Rule("MEASURE", ".bss"), Rule("PARAMETER", start=0x10, end=0x20)]
+    args = command(config, tmp_path / "demo.elf", tmp_path / "demo.a2l", rules=rules)
+    at = args.index("--from-source") + 2
+    assert args[at : at + 5] == ["--measurement-section", ".bss",
+                                 "--characteristic-range", "0x10", "0x20"]  # fmt: skip
+
+
+def test_a2ltool_alone_takes_the_variables_the_rules_pick(tmp_path):
+    folder = tmp_path / "ecu"
+    folder.mkdir()
+    path = folder / "demo_a2l.h"
+    config = Config(header(path))
+    config.set(Item("meas_battery_mv", "MEASURE", "UWORD", low="0", high="15"))
+    config.set_rules([Rule("MEASURE", ".bss"), Rule("PARAMETER", start=0x4010, end=0x4014)])
+    config.write(path)
+    a2l = folder / "demo.a2l"
+    response = a2ltool.write_response(command(path, ELF, a2l, rules=config.rules),
+                                      args_path(path))  # fmt: skip
+    program = a2ltool.program(ROOT / "a2lgen")
+    done = subprocess.run([str(program), f"@{response.name}"], cwd=folder, capture_output=True,
+                          text=True, check=False, timeout=60)  # fmt: skip
+    assert done.returncode == 0, done.stdout + done.stderr
+    text = a2l.read_text(encoding="utf-8")
+    assert set(re.findall(r"/begin CHARACTERISTIC\s+(\S+)", text)) == {"cal_speed_limit"}
+    measured = set(re.findall(r"/begin MEASUREMENT\s+(\S+)", text))
+    assert {"meas_battery_mv", "meas_motor.speed", "meas_flags"} <= measured
+    assert not any(name.startswith("cal_") for name in measured)
+    battery = re.search(r"/begin MEASUREMENT meas_battery_mv.*?/end MEASUREMENT", text, re.S)
+    assert re.search(r"UWORD \S+ \S+ \S+ 0 15\b", battery.group()), "the configuration's limits"

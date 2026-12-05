@@ -16,6 +16,10 @@ An optional base A2L holds what a2ltool cannot make -- the XCP block, memory
 segments and pages -- and Create starts from it rather than from nothing. Create
 only reads it. The memory segments are edited on the Memory tab, which writes
 them into the base A2L and leaves the rest of it as it was (see memory.py).
+
+Variables can also be taken by the section they are in, or by an address range,
+on the By section or range tab: rules kept in the configuration and passed to
+a2ltool in the response file. The tree marks the variables they take.
 """
 
 from __future__ import annotations
@@ -87,6 +91,10 @@ S_NAME, S_KIND, S_MEMORY, S_ADDRESS, S_SIZE, S_PAGES, S_DESCRIPTION = range(len(
 #: The size a segment added by hand starts with.
 NEW_SIZE = 0x1000
 
+#: The rules table's columns.
+RULE_COLUMNS = ("As", "Section", "Start", "End", "Variables")
+R_AS, R_SECTION, R_START, R_END, R_COUNT = range(len(RULE_COLUMNS))
+
 
 def default_config(a2l: Path) -> Path:
     """Where the configuration goes if nobody said: beside the A2L, ``x.a2l`` -> ``x_a2l.h``."""
@@ -132,6 +140,8 @@ class A2lGenView(QWidget):
         self._filling = False
         #: The base A2L as read, with its segments; None where there is no file yet.
         self.memory: mem.Base | None = None
+        #: The ELF's loaded sections, as read with its variables.
+        self.sections: list[mem.Section] = []
 
         self.elf = QLineEdit()
         self.elf.setToolTip("The program built for the ECU, with its debug information (DWARF).")
@@ -185,6 +195,7 @@ class A2lGenView(QWidget):
         self.tree.itemDoubleClicked.connect(self._edit)
         self.tree.itemChanged.connect(self._changed)
         self.tree.header().resizeSection(NAME, 220)
+        self.tree.header().resizeSection(AS, 170)
         self.tree.setToolTip(
             "Double-click a chosen variable's factor, offset, unit, limits or description\n"
             "to change it. Limits are physical: in the unit, after the conversion."
@@ -211,13 +222,51 @@ class A2lGenView(QWidget):
         self.from_elf_button = QPushButton("From ELF")
         self.from_elf_button.setToolTip("Add a segment over one of the ELF's sections.")
         self.sections_menu = QMenu(self)
-        self.sections_menu.aboutToShow.connect(self._fill_sections)
+        self.sections_menu.aboutToShow.connect(
+            lambda: self._fill_sections(self.sections_menu, self.add_section)
+        )
         self.from_elf_button.setMenu(self.sections_menu)
         self.remove_segment_button = QPushButton("Remove")
         self.remove_segment_button.setToolTip("Take the selected segments out of the base A2L.")
         self.remove_segment_button.clicked.connect(self.remove_segments)
         self.by_hand_segments = QLabel()
         self.by_hand_segments.setWordWrap(True)
+
+        self.rules_table = QTableWidget(0, len(RULE_COLUMNS))
+        self.rules_table.setHorizontalHeaderLabels(RULE_COLUMNS)
+        self.rules_table.setSelectionBehavior(QAbstractItemView.SelectRows)
+        self.rules_table.setAlternatingRowColors(True)
+        self.rules_table.verticalHeader().setVisible(False)
+        self.rules_table.horizontalHeader().setStretchLastSection(True)
+        for column, width in ((R_AS, 130), (R_SECTION, 160), (R_START, 110), (R_END, 110)):
+            self.rules_table.horizontalHeader().resizeSection(column, width)
+        self.rules_table.itemChanged.connect(self._rule_edited)
+        self.rules_table.setToolTip(
+            "Variables a2ltool takes as measurements or characteristics: all those in a\n"
+            "section, or those that start in a range, up to but not including its end.\n"
+            "A variable chosen on the Variables tab keeps what it says there."
+        )
+        self.by_section_button = QPushButton("Section")
+        self.by_section_button.setToolTip("Take the variables in one of the ELF's sections.")
+        self.rule_sections_menu = QMenu(self)
+        self.rule_sections_menu.aboutToShow.connect(
+            lambda: self._fill_sections(self.rule_sections_menu, self.add_section_rule)
+        )
+        self.by_section_button.setMenu(self.rule_sections_menu)
+        self.by_range_button = QPushButton("Range")
+        self.by_range_button.setToolTip(
+            "Take the variables in an address range, starting from a section's, to narrow."
+        )
+        self.rule_ranges_menu = QMenu(self)
+        self.rule_ranges_menu.aboutToShow.connect(
+            lambda: self._fill_sections(self.rule_ranges_menu, self.add_range_rule)
+        )
+        self.by_range_button.setMenu(self.rule_ranges_menu)
+        self.remove_rule_button = QPushButton("Remove")
+        self.remove_rule_button.setToolTip("Take the selected rules out.")
+        self.remove_rule_button.clicked.connect(self.remove_rules)
+        self.rules_note = QLabel()
+        self.rules_note.setWordWrap(True)
 
         self.update_kind = QComboBox()
         for kind in UPDATE_TYPES:
@@ -311,8 +360,20 @@ class A2lGenView(QWidget):
         rows.addWidget(self.segments, 1)
         rows.addWidget(self.by_hand_segments)
 
+        by_rule = QWidget()
+        rule_rows = QVBoxLayout(by_rule)
+        rule_rows.setContentsMargins(0, 0, 0, 0)
+        rule_buttons = QHBoxLayout()
+        for button in (self.by_section_button, self.by_range_button, self.remove_rule_button):
+            rule_buttons.addWidget(button)
+        rule_buttons.addStretch(1)
+        rule_rows.addLayout(rule_buttons)
+        rule_rows.addWidget(self.rules_table, 1)
+        rule_rows.addWidget(self.rules_note)
+
         self.tabs = QTabWidget()
         self.tabs.addTab(variables, "Variables")
+        self.tabs.addTab(by_rule, "By section or range")
         self.tabs.addTab(memory, "Memory")
 
         split = QSplitter(Qt.Vertical)
@@ -445,7 +506,7 @@ class A2lGenView(QWidget):
             self.config.write(path)
             elf, a2l = self._path(self.elf), self._path(self.a2l)
             if elf is not None and a2l is not None:
-                command = cfg.command(path, elf, a2l, self._path(self.base))
+                command = cfg.command(path, elf, a2l, self._path(self.base), self.config.rules)
                 write_response(command, cfg.args_path(path))
         except OSError as error:
             self.status.setText(f"The configuration could not be written: {error}")
@@ -624,19 +685,21 @@ class A2lGenView(QWidget):
         kept = [s for row, s in enumerate(self.memory.segments) if row not in rows]
         self.write_segments(kept)
 
-    def _fill_sections(self) -> None:
-        self.sections_menu.clear()
-        elf = self._path(self.elf)
-        try:
-            found = mem.sections(elf) if elf is not None and elf.is_file() else []
-        except OSError:
-            found = []
-        if not found:
-            self.sections_menu.addAction("No ELF with sections chosen").setEnabled(False)
-        for section in found:
+    def _fill_sections(self, menu: QMenu, add) -> None:
+        """A menu of the ELF's sections, each given to add when chosen."""
+        menu.clear()
+        if not self.sections:
+            menu.addAction("No ELF with sections chosen").setEnabled(False)
+        for section in self.sections:
             text = f"{section.name}\t0x{section.address:X}, 0x{section.size:X} bytes"
-            action = self.sections_menu.addAction(text)
-            action.triggered.connect(lambda _checked=False, s=section: self.add_section(s))
+            action = menu.addAction(text)
+            action.triggered.connect(lambda _checked=False, s=section: add(s))
+
+    def _read_sections(self, elf: Path | None) -> None:
+        try:
+            self.sections = mem.sections(elf) if elf is not None and elf.is_file() else []
+        except OSError:
+            self.sections = []
 
     def _segment_at(self, row: int) -> mem.Segment | str:
         """The segment a row of the table now says, or why it is not one."""
@@ -677,6 +740,156 @@ class A2lGenView(QWidget):
                 self._row_changed(row)
                 return
 
+    # --- variables by section or range -----------------------------------------------------
+    def _bounds(self) -> dict[str, tuple[int, int]]:
+        return {s.name: (s.address, s.address + s.size) for s in self.sections}
+
+    def picked(self, name: str) -> str | None:
+        """The kind the first rule that takes a variable makes it; None if none does."""
+        variable = self.variables.get(name)
+        if variable is None:
+            return None
+        bounds = self._bounds()
+        rule = next((r for r in self.config.rules if r.picks(variable.address, bounds)), None)
+        return rule.kind if rule else None
+
+    def clashes(self) -> list[str]:
+        """Variables chosen as one kind and taken by a rule as the other: a2ltool makes both."""
+        bounds = self._bounds()
+        out = []
+        for name, item in self.config.items.items():
+            variable = self.variables.get(name)
+            if variable is not None and any(
+                r.kind != item.kind and r.picks(variable.address, bounds) for r in self.config.rules
+            ):
+                out.append(name)
+        return out
+
+    def fill_rules(self) -> None:
+        """The rules table made to show the rules; its cells kept and set, as the memory's are."""
+        self._filling, was = True, self._filling
+        bounds = self._bounds()
+        rules = self.config.rules
+        self.rules_table.setRowCount(len(rules))
+        editable = Qt.ItemIsSelectable | Qt.ItemIsEnabled | Qt.ItemIsEditable
+        fixed = Qt.ItemIsSelectable | Qt.ItemIsEnabled
+        for row, rule in enumerate(rules):
+            count = sum(rule.picks(v.address, bounds) for v in self.variables.values())
+            if rule.section:  # the section's bounds, shown where the ELF has it
+                start, end = bounds.get(rule.section, (None, None))
+            else:
+                start, end = rule.start, rule.end
+            cells = {
+                R_SECTION: (rule.section, editable if rule.section else fixed),
+                R_START: (
+                    "" if start is None else f"0x{start:X}",
+                    fixed if rule.section else editable,
+                ),
+                R_END: ("" if end is None else f"0x{end:X}", fixed if rule.section else editable),
+                R_COUNT: (str(count), fixed),
+            }
+            for column, (text, flags) in cells.items():
+                if (item := self.rules_table.item(row, column)) is None:
+                    item = QTableWidgetItem()
+                    self.rules_table.setItem(row, column, item)
+                item.setText(text)
+                item.setFlags(flags)
+            box = self.rules_table.cellWidget(row, R_AS)
+            if box is None:
+                box = QComboBox()
+                for kind in cfg.KINDS:
+                    box.addItem(SHOWN[kind], kind)
+                box.currentIndexChanged.connect(lambda _i, box=box: self._rule_chosen(box))
+                self.rules_table.setCellWidget(row, R_AS, box)
+            box.setCurrentIndex(cfg.KINDS.index(rule.kind))
+        self._note_rules()
+        self._filling = was
+
+    def _note_rules(self) -> None:
+        if self.config.rules_by_hand:
+            text = "The rules are written by hand in the configuration, and left as they are."
+        elif clashes := self.clashes():
+            text = (
+                f"Chosen as one kind and taken by a rule as the other, so a2ltool makes both: "
+                f"{', '.join(clashes)}."
+            )
+        else:
+            text = ""
+        self.rules_note.setText(text)
+
+    def write_rules(self, rules: list[cfg.Rule]) -> bool:
+        """The rules checked and kept in the configuration, with the command."""
+        if self.config.rules_by_hand:
+            self.status.setText("The rules are written by hand in the configuration.")
+            self.fill_rules()
+            return False
+        for rule in rules:
+            if problem := rule.problem():
+                self.status.setText(f"{rule.section or 'A range'}: {problem}.")
+                self.fill_rules()
+                return False
+        before = list(self.config.rules)
+        self.config.set_rules(rules)
+        if not self.save():
+            self.config.set_rules(before)
+            self.fill_rules()
+            return False
+        self.status.setText("")
+        self.fill_rules()
+        for name in self.rows:
+            self._show(name)
+        self._apply_filter()
+        self._count()
+        return True
+
+    def add_section_rule(self, section: mem.Section) -> None:
+        self.write_rules([*self.config.rules, cfg.Rule("MEASURE", section.name)])
+
+    def add_range_rule(self, section: mem.Section) -> None:
+        rule = cfg.Rule("MEASURE", start=section.address, end=section.address + section.size)
+        self.write_rules([*self.config.rules, rule])
+
+    def remove_rules(self) -> None:
+        rows = {index.row() for index in self.rules_table.selectionModel().selectedRows()}
+        if not rows:
+            self.status.setText("Select the rules first.")
+            return
+        self.write_rules([r for row, r in enumerate(self.config.rules) if row not in rows])
+
+    def _rule_at(self, row: int) -> cfg.Rule | str:
+        rule = self.config.rules[row]
+        kind = self.rules_table.cellWidget(row, R_AS).currentData()
+        if rule.section:
+            return cfg.Rule(kind, self.rules_table.item(row, R_SECTION).text().strip())
+        start, end = (mem.number(self.rules_table.item(row, c).text()) for c in (R_START, R_END))
+        if start is None or end is None:
+            return "the start and end are addresses, 0x before hex"
+        return cfg.Rule(kind, start=start, end=end)
+
+    def _rule_row_changed(self, row: int) -> None:
+        if not 0 <= row < len(self.config.rules):
+            return
+        rule = self._rule_at(row)
+        if isinstance(rule, str):
+            self.status.setText(f"{rule[0].upper()}{rule[1:]}.")
+            self.fill_rules()
+            return
+        rules = list(self.config.rules)
+        rules[row] = rule
+        self.write_rules(rules)
+
+    def _rule_edited(self, item: QTableWidgetItem) -> None:
+        if not self._filling:
+            self._rule_row_changed(item.row())
+
+    def _rule_chosen(self, box: QComboBox) -> None:
+        if self._filling:
+            return
+        for row in range(self.rules_table.rowCount()):
+            if self.rules_table.cellWidget(row, R_AS) is box:
+                self._rule_row_changed(row)
+                return
+
     # --- the tree ------------------------------------------------------------------------
     def fill(self) -> None:
         """The tree made again from the ELF's variables and the configuration."""
@@ -707,6 +920,7 @@ class A2lGenView(QWidget):
             self.rows[name] = row
             self._show(name)
         self._filling = False
+        self.fill_rules()
         self._apply_filter()
         self._count()
 
@@ -717,7 +931,17 @@ class A2lGenView(QWidget):
         self._filling, was = True, self._filling
         variable = self.variables.get(name)
         item = self.config.items.get(name)
-        kind = BY_HAND if name in self.config.by_hand else SHOWN.get(item.kind) if item else ""
+        picked = self.picked(name) if name not in self.config.by_hand else None
+        if name in self.config.by_hand:
+            kind = BY_HAND
+        elif item is not None and picked not in (None, item.kind):
+            kind = f"{SHOWN[item.kind]}, and {SHOWN[picked].lower()} by rule"
+        elif item is not None:
+            kind = SHOWN[item.kind]
+        elif picked is not None:
+            kind = f"{SHOWN[picked]}, by rule"
+        else:
+            kind = ""
         row.setText(AS, kind)
         shape = "".join(f"[{n}]" for n in variable.dims) if variable else ""
         row.setText(TYPE, f"{variable.data_type}{shape}" if variable else "")
@@ -761,7 +985,11 @@ class A2lGenView(QWidget):
         def walk(row: QTreeWidgetItem) -> bool:
             name = row.data(NAME, Qt.UserRole)
             if name is not None and row.childCount() == 0:
-                chosen = name in self.config.items or name in self.config.by_hand
+                chosen = (
+                    name in self.config.items
+                    or name in self.config.by_hand
+                    or self.picked(name) is not None
+                )
                 shown = test(name) and (chosen or not only)
             else:
                 shown = False
@@ -777,17 +1005,23 @@ class A2lGenView(QWidget):
     def _count(self) -> None:
         kinds = [item.kind for item in self.config.items.values()]
         measures, parameters = kinds.count("MEASURE"), kinds.count("PARAMETER")
+        by_rule = sum(
+            1 for name in self.variables if name not in self.config.items and self.picked(name)
+        )
         self.count.setText(
             f"{measures} measurement{'s' * (measures != 1)}, "
             f"{parameters} characteristic{'s' * (parameters != 1)}"
             + (f", {len(self.config.by_hand)} by hand" if self.config.by_hand else "")
+            + (f", {by_rule} by rule" if by_rule else "")
         )
+        self._note_rules()
 
     # --- listing the ELF's variables -----------------------------------------------------
     def list_variables(self) -> None:
         elf = self._path(self.elf)
         if elf is None or not elf.is_file():
             self.variables = {}
+            self.sections = []
             self.fill()
             return
         self._wanted = elf
@@ -813,9 +1047,11 @@ class A2lGenView(QWidget):
             return
         if code == 0 and listed is not None and listed.is_file():
             self.variables = {v.name: v for v in read_listing(listed.read_text(encoding="utf-8"))}
+            self._read_sections(self._listing)
             self.status.setText(f"{len(self.variables)} variables in the ELF.")
         else:
             self.variables = {}
+            self.sections = []
             self.output.setPlainText(output)
             self.status.setText(f"The ELF's variables could not be read (exit code {code}).")
         if scratch is not None:
@@ -859,7 +1095,7 @@ class A2lGenView(QWidget):
         if (paths := self._paths(need_elf=True)) is None:
             return
         _elf, a2l = paths
-        if not self.config.items and not self.config.by_hand:
+        if not self.config.items and not self.config.by_hand and not self.config.rules:
             self.status.setText("Choose the variables to put in the A2L first.")
             return
         if (problem := self.base_problem(a2l)) is not None:

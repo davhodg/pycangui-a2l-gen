@@ -338,7 +338,7 @@ def test_replacing_an_a2l_is_asked_in_pycanguis_box(app, view, tmp_path, monkeyp
 # --- the memory segments --------------------------------------------------------------------
 def sections_offered(view) -> dict[str, object]:
     """The From ELF menu's actions, by section name."""
-    view._fill_sections()
+    view._fill_sections(view.sections_menu, view.add_section)
     return {a.text().split("\t")[0]: a for a in view.sections_menu.actions() if a.isEnabled()}
 
 
@@ -419,3 +419,78 @@ def test_without_an_a2l_or_a_base_no_segment_is_written(app, view, tmp_path):
     view.add_segment()
     assert shown(view) == [] and view.base.text() == ""
     assert sections_offered(view) == {}
+
+
+# --- variables by section or range ----------------------------------------------------------
+def add_rule(view, menu, section: str) -> None:
+    add = view.add_section_rule if menu == "section" else view.add_range_rule
+    menu = view.rule_sections_menu if menu == "section" else view.rule_ranges_menu
+    view._fill_sections(menu, add)
+    next(a for a in menu.actions() if a.text().split("\t")[0] == section).trigger()
+
+
+def in_section(view, section: str) -> set[str]:
+    bounds = next((s.address, s.address + s.size) for s in view.sections if s.name == section)
+    return {n for n, v in view.variables.items() if bounds[0] <= v.address < bounds[1]}
+
+
+def test_variables_taken_by_section_and_range_go_through_create(app, view, tmp_path):
+    out = files(app, view, tmp_path)
+    add_rule(view, "section", ".bss")
+    bss = in_section(view, ".bss")
+    assert bss and all(view.picked(name) == "MEASURE" for name in bss)
+    assert view.rules_table.item(0, 4).text() == str(len(bss))
+    # A range over .data, made characteristics and narrowed to one variable,
+    # the end first: it must stay after the start.
+    add_rule(view, "range", ".data")
+    view.rules_table.cellWidget(1, 0).setCurrentIndex(1)
+    start = view.variables["cal_speed_limit"].address
+    view.rules_table.item(1, 3).setText(hex(start + 2))
+    view.rules_table.item(1, 2).setText(hex(start))
+    assert [r.kind for r in config_of(view).rules] == ["MEASURE", "PARAMETER"]
+    assert (config_of(view).rules[1].start, config_of(view).rules[1].end) == (start, start + 2)
+    assert view.picked("cal_speed_limit") == "PARAMETER" and view.picked("cal_gain") is None
+    view.chosen_only.setChecked(True)
+    assert not view.rows["meas_position"].isHidden() and view.rows["cal_gain"].isHidden()
+    view.create()
+    assert finished(app, view, "create") == 0, view.output.toPlainText()
+    assert measured(out, "CHARACTERISTIC") == {"cal_speed_limit"}
+    assert bss <= measured(out)
+    view.rules_table.selectRow(0)
+    view.remove_rules()
+    assert [r.kind for r in config_of(view).rules] == ["PARAMETER"]
+    assert view.picked("meas_position") is None
+
+
+def test_a_variable_chosen_as_the_other_kind_from_its_rule_is_warned_of(app, view, tmp_path):
+    files(app, view, tmp_path)
+    select(view, "cal_speed_limit")
+    view.choose("MEASURE")
+    assert view.clashes() == [] and view.rules_note.text() == ""
+    add_rule(view, "section", ".data")
+    view.rules_table.cellWidget(0, 0).setCurrentIndex(1)
+    assert view.clashes() == ["cal_speed_limit"] and view.rules_note.text()
+    view.rules_table.cellWidget(0, 0).setCurrentIndex(0)
+    assert view.clashes() == []
+
+
+def test_a_wrong_rule_is_put_back_and_the_configuration_left_as_it_was(app, view, tmp_path):
+    files(app, view, tmp_path)
+    add_rule(view, "range", ".data")
+    add_rule(view, "section", ".bss")
+    path = Path(view.config_path.text())
+    before = path.read_bytes()
+    for row, column, text in ((0, 3, "0x0"), (0, 2, "start"), (1, 1, ". bss"), (1, 1, "")):
+        view.rules_table.item(row, column).setText(text)
+        assert path.read_bytes() == before, (row, column, text)
+    assert len(view.rules_table.findChildren(QComboBox)) == 2
+
+
+def test_rules_written_by_hand_are_left_alone(app, view, tmp_path):
+    files(app, view, tmp_path)
+    path = Path(view.config_path.text())
+    path.write_text("/* a2lgen rules: by hand\nMEASUREMENT_SECTION .bss\nmore\n*/\n")
+    view.load_config()
+    assert view.config.rules_by_hand and view.rules_note.text()
+    add_rule(view, "section", ".data")
+    assert path.read_text() == "/* a2lgen rules: by hand\nMEASUREMENT_SECTION .bss\nmore\n*/\n"

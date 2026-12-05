@@ -53,6 +53,29 @@ The file can be edited by hand too. The pane edits only the blocks it writes, on
 with the lines above. Anything else is left as it is and shown as written by hand: other
 definitions, text outside the comments, and a block with a FORMULA or TABLE conversion.
 
+## Variables by section or range
+
+For an ECU whose calibration data has a section of its own, variables can be taken by section
+or by address range instead of one by one. On the *By section or range* tab, *Section* takes
+all the variables in one of the ELF's sections. *Range* takes those that start in an address
+range, up to but not including its end. It starts from a section's bounds, to be narrowed.
+Each rule makes its variables measurements or characteristics. The tree marks the variables a
+rule takes, and the *Variables* column shows how many each rule takes.
+
+The rules are kept in the configuration, in a comment of the pane's own that a2ltool passes
+over, and go into `demo_a2l.args` as a2ltool's options:
+
+```c
+/* a2lgen rules: variables a2ltool takes by section or address range, from the .args file
+MEASUREMENT_SECTION .bss
+CHARACTERISTIC_RANGE 0x4000 0x4030
+*/
+```
+
+That is `--measurement-section .bss --characteristic-range 0x4000 0x4030`. A variable chosen
+on the *Variables* tab keeps its conversion, unit and limits. If a rule takes it as the other
+kind, a2ltool makes both, and the pane says which variables those are.
+
 ## A base A2L
 
 a2ltool makes the variables, and nothing about the ECU itself: no XCP block (its identifiers,
