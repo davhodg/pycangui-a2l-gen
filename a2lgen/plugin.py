@@ -16,7 +16,7 @@ from .pane import A2lGenView
 
 API_VERSION = 3
 NAME = "A2L generator"
-VERSION = "0.2"
+VERSION = "0.3"
 DESCRIPTION = (
     "Creates an A2L file from an ECU's ELF, updates it after a rebuild, and checks it, "
     "with a2ltool."
