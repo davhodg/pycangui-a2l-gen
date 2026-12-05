@@ -57,7 +57,7 @@ definitions, text outside the comments, and a block with a FORMULA or TABLE conv
 
 In pycangui, *Manage plugins*, *Check for plugins*, or install the zip from the
 [releases](https://github.com/davhodg/pycangui-a2l-gen/releases). One zip serves Windows, Linux
-and macOS: it carries a2ltool for each.
+and macOS, on x86-64 and ARM64: it carries a2ltool for each.
 
 It needs pycangui with plugin API 3, which is in the release after 0.6.2; until then, pycangui
 from master.

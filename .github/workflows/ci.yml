@@ -21,11 +21,18 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
+        os: [ubuntu-latest, windows-latest, macos-latest, ubuntu-24.04-arm]
         python: ["3.14"]
         include:
           - os: ubuntu-latest
             python: "3.12"
+          # Windows on ARM runs the x86-64 a2ltool emulated, but gets its own.
+          # PySide6 misbehaves there in pycangui's own tests, so a failing test
+          # run does not stop its a2ltool going into the release; a2ltool is
+          # still run before it is kept.
+          - os: windows-11-arm
+            python: "3.14"
+            experimental: true
     steps:
       # a2ltool is a submodule, pinned to the release the plugin carries. Its
       # test files are in Git LFS and are not needed: not fetched.
@@ -45,18 +52,49 @@ jobs:
           python -m ruff check .
           python -m ruff format --check .
 
-      # Rust is on every runner. A Mac build is for both kinds of Mac; a Linux
-      # build is against musl, linked statically, to run on any Linux.
+      # Rust is on GitHub's own runners; the ARM ones may lack it. A Mac build
+      # is for both kinds of Mac; a Linux build is against musl, linked
+      # statically, to run on any Linux of its processor.
+      - name: Install Rust where it is missing (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          if ! command -v cargo >/dev/null; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
+            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          fi
+
+      - name: Install Rust where it is missing (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) {
+            $arch = if ($env:RUNNER_ARCH -eq 'ARM64') { 'aarch64' } else { 'x86_64' }
+            Invoke-WebRequest "https://static.rust-lang.org/rustup/dist/$arch-pc-windows-msvc/rustup-init.exe" -OutFile rustup-init.exe
+            ./rustup-init.exe -y --profile minimal
+            "$env:USERPROFILE\.cargo\bin" | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+          }
+
       - name: Add the Mac targets
         if: runner.os == 'macOS'
         run: rustup target add aarch64-apple-darwin x86_64-apple-darwin
 
       - name: Add the musl target
         if: runner.os == 'Linux'
-        run: rustup target add x86_64-unknown-linux-musl
+        run: rustup target add "$(rustc -vV | sed -n 's/^host: //p' | sed 's/-gnu$/-musl/')"
 
       - name: Build a2ltool into the plugin
         run: python build/build.py
+
+      - name: Run it
+        shell: bash
+        run: |
+          case "${{ runner.os }}-${{ runner.arch }}" in
+            Windows-X64) a2lgen/bin/a2ltool-x86_64.exe --version ;;
+            Windows-ARM64) a2lgen/bin/a2ltool-arm64.exe --version ;;
+            Linux-X64) a2lgen/bin/a2ltool-linux-x86_64 --version ;;
+            Linux-ARM64) a2lgen/bin/a2ltool-linux-arm64 --version ;;
+            macOS-*) a2lgen/bin/a2ltool-macos --version ;;
+          esac
 
       # Qt needs a display. The tests ask for the offscreen platform, but
       # Linux runners also lack the X libraries Qt links against.
@@ -69,17 +107,18 @@ jobs:
             libxcb-render-util0 libxcb-shape0 libxcb-xinerama0
 
       - name: Test
+        continue-on-error: ${{ matrix.experimental == true }}
         env:
           QT_QPA_PLATFORM: offscreen
         run: python -m pytest -q -n auto
 
       # On a tag, the a2ltool this job built and tested goes into the release:
-      # one from each system.
+      # one from each system and processor.
       - name: Keep a2ltool for the release
         if: startsWith(github.ref, 'refs/tags/v') && matrix.python == '3.14'
         uses: actions/upload-artifact@v7
         with:
-          name: a2ltool-${{ runner.os }}
+          name: a2ltool-${{ runner.os }}-${{ runner.arch }}
           path: a2lgen/bin/
           if-no-files-found: error
 

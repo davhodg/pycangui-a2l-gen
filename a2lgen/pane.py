@@ -92,9 +92,10 @@ class A2lGenView(QWidget):
     def __init__(self, app, folder: Path) -> None:
         super().__init__()
         self.app = app
-        self.run = Run(folder, self)
+        find = getattr(app, "program", None)  # plugin API 4
+        self.run = Run(folder, self, find)
         self.run.finished.connect(self._done)
-        self.lister = Run(folder, self)
+        self.lister = Run(folder, self, find)
         self.lister.finished.connect(self._listed)
         #: What the last run was, and what it ended with; None before the first.
         self.last: tuple[str, int] | None = None

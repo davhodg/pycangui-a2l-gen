@@ -6,9 +6,9 @@
     python build/pack.py v0.1                the zip, refused unless the tag is VERSION
     python build/pack.py --list ZIP          plugins.json written for ZIP, a release's zip
 
-One zip for Windows, Linux and macOS: it carries a2ltool for each, and the
-plugin runs the one for the computer it is on. The CI builds each on its own
-system and packs them when a tag v<VERSION> is pushed.
+One zip for Windows, Linux and macOS, on x86-64 and ARM64: it carries a2ltool
+for each, and the plugin runs the one for the computer it is on. The CI builds
+each on its own kind of runner and packs them when a tag v<VERSION> is pushed.
 
 The zip is not the same from one build to the next -- compilers stamp what
 they make -- so plugins.json is written from the zip the release has, once it
@@ -32,8 +32,15 @@ LISTING = ROOT / "plugins.json"
 #: Where a release's zip is, for plugins.json.
 RELEASE = "https://github.com/davhodg/pycangui-a2l-gen/releases/download/v{version}/{zip}"
 PAGE = "https://github.com/davhodg/pycangui-a2l-gen"
-#: The programs the plugin carries, one for each system: as a2lgen/a2ltool.py names them.
-PROGRAMS = ("bin/a2ltool.exe", "bin/a2ltool", "bin/a2ltool-macos")
+#: The programs the plugin carries, for each system and processor: as
+#: a2lgen/a2ltool.py names them, the Mac's one program serving both kinds.
+PROGRAMS = (
+    "bin/a2ltool-x86_64.exe",
+    "bin/a2ltool-arm64.exe",
+    "bin/a2ltool-linux-x86_64",
+    "bin/a2ltool-linux-arm64",
+    "bin/a2ltool-macos",
+)
 #: a2ltool's licence, beside it in bin.
 LICENCES = ("bin/a2ltool-LICENSE-MIT", "bin/a2ltool-LICENSE-APACHE")
 #: The plugin's own licence and notice, beside it in the zip.

@@ -9,28 +9,71 @@ variables is not cut short by the length Windows allows a command line.
 
 It reports on its standard output, and an error ends it with exit code 1. What
 it says is shown as it said it: the pane does not try to read meaning into it.
+
+The plugin carries a2ltool for each system and processor it runs on: Windows
+and Linux on x86-64 and on ARM64, and macOS as one program for both kinds of
+Mac. pycangui with plugin API 4 picks the one for this computer and refuses one
+built for another saying so (``app.program``); an older pycangui gets the same
+choice made here.
 """
 
 from __future__ import annotations
 
+import platform
 import re
 import sys
+import sysconfig
 import tempfile
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
 from PySide6.QtCore import QObject, QProcess, Signal
 
-#: The program for each system, in the plugin's bin folder. One plugin carries
-#: all three, so each has its own name.
-PROGRAMS = {"win32": "a2ltool.exe", "linux": "a2ltool", "darwin": "a2ltool-macos"}
+#: The program for each system and processor, in the plugin's bin folder. One
+#: plugin carries them all, so each has its own name; a Mac's runs on both kinds.
+PROGRAMS = {
+    ("win32", "x86_64"): "a2ltool-x86_64.exe",
+    ("win32", "arm64"): "a2ltool-arm64.exe",
+    ("linux", "x86_64"): "a2ltool-linux-x86_64",
+    ("linux", "arm64"): "a2ltool-linux-arm64",
+    ("darwin", "x86_64"): "a2ltool-macos",
+    ("darwin", "arm64"): "a2ltool-macos",
+}
+#: The name ``app.program`` is given on each system: pycangui adds the processor
+#: to it, ``.exe`` on Windows, and falls back to it as it is.
+STEMS = {"win32": "bin/a2ltool", "linux": "bin/a2ltool-linux", "darwin": "bin/a2ltool-macos"}
+#: The ways a processor is spelled, to the one the programs' names use.
+MACHINES = {
+    "x86_64": "x86_64",
+    "amd64": "x86_64",
+    "x64": "x86_64",
+    "aarch64": "arm64",
+    "arm64": "arm64",
+}
 #: What --update takes: everything about each item, or only its address.
 UPDATE_TYPES = ("FULL", "ADDRESSES")
 
 
-def program(folder: Path, system: str = sys.platform) -> Path:
-    """The a2ltool the plugin carries for this system."""
-    return folder / "bin" / PROGRAMS.get(system, "a2ltool")
+def machine() -> str:
+    """This computer's processor, as the programs' names say it: Python's own
+    on Windows, where an x86-64 Python emulated on ARM runs the x86-64 a2ltool
+    as happily as it runs itself."""
+    for name in (sysconfig.get_platform().rpartition("-")[2], platform.machine()):
+        if found := MACHINES.get(name.lower()):
+            return found
+    return platform.machine().lower()
+
+
+def program(folder: Path, system: str = sys.platform, arch: str | None = None) -> Path:
+    """The a2ltool the plugin carries for this system and processor. Windows on
+    ARM runs the x86-64 one, emulated, where there is no ARM64 one."""
+    arch = arch or machine()
+    name = PROGRAMS.get((system, arch), f"a2ltool-{system}-{arch}")
+    path = folder / "bin" / name
+    if system == "win32" and not path.is_file():
+        return folder / "bin" / PROGRAMS[("win32", "x86_64")]
+    return path
 
 
 def quote(arg: str) -> str:
@@ -129,9 +172,17 @@ class Run(QObject):
 
     finished = Signal(int, str)
 
-    def __init__(self, folder: Path, parent: QObject | None = None) -> None:
+    def __init__(
+        self,
+        folder: Path,
+        parent: QObject | None = None,
+        find: Callable[[str], Path] | None = None,
+    ) -> None:
         super().__init__(parent)
         self.folder = Path(folder)
+        #: pycangui's ``app.program`` (plugin API 4), which picks the program and
+        #: says why none will run here; None to pick it here.
+        self._find = find
         self._process: QProcess | None = None
         self._scratch: tempfile.TemporaryDirectory | None = None
         self._output: list[str] = []
@@ -153,8 +204,21 @@ class Run(QObject):
             raise RuntimeError("a2ltool is already running")
         self._launch(Path(response).resolve(), Path(response).resolve().parent)
 
+    def program(self) -> Path:
+        """The a2ltool to run. FileNotFoundError or ValueError, saying why, if
+        pycangui finds none that runs on this computer."""
+        if self._find is not None:
+            return Path(self._find(STEMS.get(sys.platform, "bin/a2ltool")))
+        return program(self.folder)
+
     def _launch(self, response: Path, folder: Path | None) -> None:
         self._output = []
+        try:
+            path = self.program()
+        except (FileNotFoundError, ValueError) as exc:
+            self._output.append(f"a2ltool could not be started: {exc}\n")
+            self._end(-1)
+            return
         process = self._process = QProcess(self)
         process.setProcessChannelMode(QProcess.MergedChannels)
         process.readyReadStandardOutput.connect(self._read)
@@ -162,7 +226,7 @@ class Run(QObject):
         process.errorOccurred.connect(self._failed)
         if folder is not None:
             process.setWorkingDirectory(str(folder))
-        process.start(str(program(self.folder)), [f"@{response.name if folder else response}"])
+        process.start(str(path), [f"@{response.name if folder else response}"])
 
     def stop(self) -> None:
         if self._process is not None:

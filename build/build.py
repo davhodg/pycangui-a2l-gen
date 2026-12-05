@@ -14,8 +14,12 @@ What is built must run on any computer of its kind, not just the one it was
 built on. On Windows the C runtime is linked in (``crt-static``), so no Visual
 C++ redistributable is needed; on Linux it is built against musl and linked
 statically, so it does not depend on the glibc of the system that built it
-(``rustup target add x86_64-unknown-linux-musl``). macOS has its runtime on
-every Mac.
+(``rustup target add x86_64-unknown-linux-musl``, or ``aarch64-unknown-linux-musl``
+on ARM). macOS has its runtime on every Mac.
+
+Windows and Linux programs are built for the processor of the computer that
+builds them, x86-64 or ARM64, and named for it: the CI builds each on its own
+kind of runner.
 
 Cargo's output goes to build/target rather than into the submodule, which stays
 as it was checked out. a2ltool's two licence files go into bin beside it: the
@@ -32,8 +36,17 @@ ROOT = Path(__file__).resolve().parents[1]
 SOURCE = ROOT / "external" / "a2ltool"
 TARGET = ROOT / "build" / "target"
 BIN = ROOT / "a2lgen" / "bin"
-#: The program's name in bin, for each system: as a2lgen/a2ltool.py has it.
-PROGRAMS = {"win32": "a2ltool.exe", "linux": "a2ltool", "darwin": "a2ltool-macos"}
+#: The program's name in bin, for each system and processor: as a2lgen/a2ltool.py has it.
+PROGRAMS = {
+    ("win32", "x86_64"): "a2ltool-x86_64.exe",
+    ("win32", "arm64"): "a2ltool-arm64.exe",
+    ("linux", "x86_64"): "a2ltool-linux-x86_64",
+    ("linux", "arm64"): "a2ltool-linux-arm64",
+    ("darwin", "x86_64"): "a2ltool-macos",
+    ("darwin", "arm64"): "a2ltool-macos",
+}
+#: A target triple's processor, as the names say it.
+ARCHES = {"x86_64": "x86_64", "aarch64": "arm64"}
 #: Both kinds of Mac, joined into one program.
 MAC_TARGETS = ("aarch64-apple-darwin", "x86_64-apple-darwin")
 LICENCES = ("LICENSE-MIT", "LICENSE-APACHE")
@@ -64,8 +77,16 @@ def host() -> str:
     )
 
 
-def build() -> Path:
-    """Build it, and answer where the program is."""
+def name_in_bin(target: str, system: str = sys.platform) -> str:
+    """What the program built for ``target`` is called in bin."""
+    arch = ARCHES.get(target.split("-")[0])
+    if (system, arch) not in PROGRAMS:
+        sys.exit(f"a2lgen carries no a2ltool for {target}")
+    return PROGRAMS[(system, arch)]
+
+
+def build() -> tuple[Path, str]:
+    """Build it, and answer where the program is and its name in bin."""
     if sys.platform == "darwin":
         built = []
         for target in MAC_TARGETS:
@@ -73,22 +94,22 @@ def build() -> Path:
             built.append(TARGET / target / "release" / "a2ltool")
         joined = TARGET / "a2ltool-universal"
         subprocess.run(["lipo", "-create", "-output", str(joined), *map(str, built)], check=True)
-        return joined
+        return joined, name_in_bin(host())
     target = host()
     if sys.platform == "win32":
         cargo("--target", target, rustflags="-C target-feature=+crt-static")
-        return TARGET / target / "release" / "a2ltool.exe"
+        return TARGET / target / "release" / "a2ltool.exe", name_in_bin(target)
     target = target.replace("-gnu", "-musl")
     cargo("--target", target)
-    return TARGET / target / "release" / "a2ltool"
+    return TARGET / target / "release" / "a2ltool", name_in_bin(target)
 
 
 def main() -> int:
     if not (SOURCE / "Cargo.toml").is_file():
         sys.exit("external/a2ltool is empty: git submodule update --init")
-    program = build()
+    program, name = build()
     BIN.mkdir(parents=True, exist_ok=True)
-    placed = BIN / PROGRAMS.get(sys.platform, "a2ltool")
+    placed = BIN / name
     shutil.copy2(program, placed)
     placed.chmod(placed.stat().st_mode | 0o755)
     for name in LICENCES:

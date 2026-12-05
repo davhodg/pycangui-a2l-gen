@@ -43,21 +43,25 @@ dependency, is taken from its master branch.
 `build/build.py` builds a2ltool with cargo (Rust 1.85 or later, for its 2024 edition) and puts
 it, with its licence files, in `a2lgen/bin`, built to run on any computer of its kind: on
 Windows with the C runtime linked in; on Linux against musl, statically (`rustup target add
-x86_64-unknown-linux-musl` first); on macOS for Apple silicon and Intel joined into one program
-(`rustup target add aarch64-apple-darwin x86_64-apple-darwin` first). a2ltool's own test files
-are in Git LFS and are not needed.
+x86_64-unknown-linux-musl` first, or `aarch64-unknown-linux-musl` on ARM); on macOS for Apple
+silicon and Intel joined into one program (`rustup target add aarch64-apple-darwin
+x86_64-apple-darwin` first). On Windows and Linux it is built for the computer's own processor,
+x86-64 or ARM64, and named for it (`a2ltool-arm64.exe`, `a2ltool-linux-x86_64`). a2ltool's own
+test files are in Git LFS and are not needed.
 
 ## Continuous integration
 
 `.github/workflows/ci.yml` builds a2ltool and runs the lint and the tests on every push: the
-latest Python on Windows, Linux and macOS, and the oldest supported Python on Linux. On a tag,
-the a2ltool each system built and tested goes into the release.
+latest Python on Windows, Linux and macOS, on Windows on ARM and ARM Linux too, and the oldest
+supported Python on Linux. On a tag, the a2ltool each system and processor built and tested goes
+into the release. On Windows on ARM a failing test run is let through, as PySide6 misbehaves
+there; its a2ltool is still run before it is kept.
 
 ## Releasing
 
 1. Set `VERSION` in `a2lgen/plugin.py`, commit and push.
 2. Push an annotated tag `v<VERSION>`. The CI builds and tests a2ltool on each system, packs
-   the three into `a2lgen-<VERSION>.zip` (`build/pack.py`), attests it and makes the release.
+   the five into `a2lgen-<VERSION>.zip` (`build/pack.py`), attests it and makes the release.
 3. Write `plugins.json` from the release's zip and commit it -- the zip is not the same from
    one build to the next, so it is listed as released:
 
