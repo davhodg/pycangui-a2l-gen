@@ -5,10 +5,10 @@
       "name": "a2lgen",
       "title": "A2L generator",
       "description": "Creates an A2L file from an ECU's ELF, updates it after a rebuild, and checks it, with a2ltool.",
-      "version": "0.3",
+      "version": "0.4",
       "api_version": 3,
-      "url": "https://github.com/davhodg/pycangui-a2l-gen/releases/download/v0.3/a2lgen-0.3.zip",
-      "sha256": "85fe164d4801e10f1211e14a41bc5ea5e1bc2bccce30c30f748bb895cfcdf39a",
+      "url": "https://github.com/davhodg/pycangui-a2l-gen/releases/download/v0.4/a2lgen-0.4.zip",
+      "sha256": "7677c7b4cec29544d8b31e07d527d725283e3436b4f494990735ac4d28a2ff70",
       "page": "https://github.com/davhodg/pycangui-a2l-gen"
     }
   ]
