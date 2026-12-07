@@ -63,6 +63,10 @@ FROM_A2L = {name: name for name in DATA_TYPES[:8]} | {
 }
 
 _COMMENT = re.compile(r"/\*.*?\*/", re.DOTALL)
+#: A symbol's name, which the format lets be quoted, for other characters.
+_SYMBOL = re.compile(r'SYMBOL\s*=\s*(?:"([^"\n]*)"|(\S+))')
+#: A definition in // comments, one line each: the pane leaves those alone.
+_LINE_SYMBOL = re.compile(r"//[ \t]*@@[ \t]*" + _SYMBOL.pattern)
 _RANGE = re.compile(r"\[\s*(\S+?)\s*\.\.\.\s*(\S+?)\s*\]")
 _LINEAR = re.compile(r'LINEAR\s+(\S+)\s+(\S+)\s+"([^"]*)"\s*$')
 _UNIT = re.compile(r'"([^"]*)"\s*$')
@@ -258,11 +262,16 @@ def _definitions(comment: str) -> list[str]:
     return out
 
 
+def _name(symbol: re.Match) -> str:
+    """The name a SYMBOL line gives, quoted or not."""
+    return symbol.group(1) if symbol.group(1) is not None else symbol.group(2)
+
+
 def _item(lines: list[str]) -> Item | None:
     """The block as an Item, if it is one symbol the pane can edit; else None."""
     if len(lines) < 3 or lines[-1] != "END" or "END" in lines[:-1]:
         return None
-    head = re.fullmatch(r"SYMBOL\s*=\s*(\S+)", lines[0])
+    head = re.fullmatch(r'SYMBOL\s*=\s*([^\s"]+)', lines[0])  # a quoted one is by hand
     kind = re.fullmatch(r"A2L_TYPE\s*=\s*(\S+)", lines[1])
     if head is None or kind is None or kind.group(1) not in KINDS:
         return None
@@ -325,8 +334,8 @@ class Config:
             item = _item(lines)
             if item is None or item.name in self.items:
                 for line in lines:
-                    if symbol := re.fullmatch(r"SYMBOL\s*=\s*(\S+)", line):
-                        self.by_hand.add(symbol.group(1))
+                    if symbol := _SYMBOL.fullmatch(line):
+                        self.by_hand.add(_name(symbol))
                 continue
             self._parts.append(text[at : match.start()])
             self._parts.append(item)
@@ -334,6 +343,8 @@ class Config:
             written[item.name] = match.group()
             at = match.end()
         self._parts.append(text[at:])
+        for symbol in _LINE_SYMBOL.finditer(_COMMENT.sub("", text)):
+            self.by_hand.add(_name(symbol))
         for name in self.by_hand & set(self.items):
             # Defined twice: both are left as they are, and a2ltool says what it makes of it.
             item = self.items.pop(name)

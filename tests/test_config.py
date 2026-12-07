@@ -84,6 +84,15 @@ def test_a_symbol_written_twice_is_left_to_a2ltool():
     assert config.text() == text
 
 
+def test_a_quoted_symbol_or_one_in_line_comments_is_by_hand():
+    """The format allows both; the pane does not write them, so leaves them."""
+    text = '/*\n@@ SYMBOL = "q"\n@@ A2L_TYPE = MEASURE\n@@ DATA_TYPE = UBYTE\n@@ END\n*/\n'
+    text += "// @@ SYMBOL = s\n// @@ A2L_TYPE = MEASURE\n// @@ DATA_TYPE = UBYTE\n// @@ END\n"
+    config = Config(text)
+    assert config.by_hand == {"q", "s"} and config.items == {}
+    assert config.text() == text
+
+
 def test_problems_are_found_before_anything_is_written():
     assert Item("a", data_type="UWORD").problem() == ""
     for bad in (
